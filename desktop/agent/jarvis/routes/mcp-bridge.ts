@@ -4,6 +4,8 @@ import { enqueueBackgroundMessage, noopWriter, type SSEWriter } from '../orchest
 import { verifyBridgeToken } from '../../mcp/bridge-token.js'
 import { createPendingReply, completeReply, getReply } from '../../mcp/reply-inbox.js'
 import { addStage, bumpCounter, startTrace } from '../message-trace.js'
+import { resolveExternalSubtask } from '../../runtime/cmux-executor.js'
+import { noteExternalProgress } from '../action-dispatcher.js'
 
 /**
  * MCP 桥接的内部 API(给 desktop/agent/mcp/jarvis-server.mjs 用)。
@@ -59,6 +61,34 @@ export function mcpBridgeRoutes(): Router {
       return
     }
     res.json({ ok: true, service: 'jarvis-mcp-bridge' })
+  })
+
+  // Claude Code 终端执行者的机械回报(report_execution 工具的落点):
+  // completed/failed 解开挂起的任务循环;progress 记进子任务 progress。
+  // 鉴权同 MCP 桥接(本机令牌);身份不取自请求 —— 执行单登记里带真实归属。
+  r.post('/api/execution/report', (req, res) => {
+    if (!verifyBridgeToken(req.headers['x-jarvis-mcp-token'])) {
+      res.status(401).json({ ok: false, error: 'MCP 桥接令牌无效(检查 ~/.jarvis/mcp-token)' })
+      return
+    }
+    const subtaskId = String(req.body?.subtaskId ?? '').trim()
+    const status = String(req.body?.status ?? '').trim()
+    const result = String(req.body?.result ?? req.body?.note ?? '').slice(0, 4000)
+    if (!subtaskId || !['progress', 'completed', 'failed'].includes(status)) {
+      res.status(400).json({ ok: false, error: 'subtaskId 必填,status 必须是 progress|completed|failed' })
+      return
+    }
+    if (status === 'progress') {
+      const hit = noteExternalProgress(subtaskId, result || '开工')
+      res.json({ ok: hit, tracked: hit })
+      return
+    }
+    const settled = resolveExternalSubtask(subtaskId, status as 'completed' | 'failed', result)
+    if (!settled) {
+      res.status(404).json({ ok: false, error: `执行单 ${subtaskId} 不在等待回报(可能已完成/取消/超时,或不是 Claude Code 终端执行)` })
+      return
+    }
+    res.json({ ok: true })
   })
 
   r.post('/api/mcp/message', async (req, res) => {

@@ -39,6 +39,9 @@ export function getDb(): DatabaseSync {
   db.exec('PRAGMA foreign_keys = ON')
   db.exec('PRAGMA busy_timeout = 5000')
   db.exec(SCHEMA_SQL)
+  // 旧库补列(SQLite 无 ADD COLUMN IF NOT EXISTS,查表结构幂等加)
+  const subCols = (db.prepare("PRAGMA table_info(jarvis_subtasks)").all() as Row[]).map(r => r.name)
+  if (!subCols.includes('executor')) db.exec('ALTER TABLE jarvis_subtasks ADD COLUMN executor TEXT')
   _db = db
   return db
 }
@@ -57,6 +60,7 @@ CREATE INDEX IF NOT EXISTS idx_jarvis_tasks_user ON jarvis_tasks(user_id);
 CREATE TABLE IF NOT EXISTS jarvis_subtasks (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL,
   assignee TEXT NOT NULL, domain TEXT, cwd TEXT, status TEXT NOT NULL DEFAULT 'pending',
+  executor TEXT,
   progress TEXT, result TEXT, error TEXT, blocked_reason TEXT, depends_on TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT,
   turn_count INTEGER, retry_count INTEGER, tokens_input INTEGER, tokens_output INTEGER,
@@ -223,6 +227,7 @@ function mapSubTask(r: Row): Row {
   if (nn(r.error)) o.error = r.error
   if (nn(r.blocked_reason)) o.blockedReason = r.blocked_reason
   if (nn(r.started_at)) o.startedAt = r.started_at
+  if (nn(r.executor)) o.executor = r.executor
   const deps = jparse<string[] | null>(r.depends_on, null)
   if (deps) o.dependsOn = deps
   // agentType/agentName:assignee 命中 recipe → permanent + 名;否则 adhoc + 原值(TaskService)
@@ -757,11 +762,12 @@ function hSubtaskCreate(userId: string, taskId: string, body: Row): Row {
   const row: Row = {
     id: shortId(), task_id: taskId, user_id: userId, name: body.name, description: body.description,
     assignee: body.assignee, domain: body.domain ?? null, cwd: body.cwd ?? null, status: 'pending',
+    executor: body.executor ?? null,
     depends_on: Array.isArray(body.dependsOn) ? JSON.stringify(body.dependsOn) : null,
     created_at: nowIso(), updated_at: nowIso(),
   }
-  getDb().prepare('INSERT INTO jarvis_subtasks (id,task_id,user_id,name,description,assignee,domain,cwd,status,depends_on,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run(row.id, row.task_id, row.user_id, row.name, row.description, row.assignee, row.domain, row.cwd, row.status, row.depends_on, row.created_at, row.updated_at)
+  getDb().prepare('INSERT INTO jarvis_subtasks (id,task_id,user_id,name,description,assignee,domain,cwd,status,executor,depends_on,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(row.id, row.task_id, row.user_id, row.name, row.description, row.assignee, row.domain, row.cwd, row.status, row.executor, row.depends_on, row.created_at, row.updated_at)
   getDb().prepare('UPDATE jarvis_tasks SET updated_at = ? WHERE id = ?').run(nowIso(), taskId)
   return mapSubTask(getDb().prepare('SELECT * FROM jarvis_subtasks WHERE id = ?').get(row.id) as Row)
 }

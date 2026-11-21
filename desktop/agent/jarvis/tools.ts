@@ -774,7 +774,8 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
           'cwd 只在涉及具体仓库的开发类任务填(仓库绝对路径),调研/生活类不填。' +
           'skills 可选:从可用 skill 里挑出与该子任务相关的(如调研类挂 deep-research),小弟会加载对应方法论。' +
           'dependsOn 可选:有先后依赖时填前置子任务名或 1-based 序号（如 ["拉代码核实"] 或 ["1"]）。不填则并行执行；只能依赖前面的子任务。' +
-          'resumeSubtaskId 可选:若该任务与某历史子任务做过的事相关,填其 subtask id,小弟会带上那次的完整记忆(任务描述+思考+工具轨迹+沟通)继续干。通常不用填 —— 系统会按 assignee 自动匹配上次同类任务。',
+          'resumeSubtaskId 可选:若该任务与某历史子任务做过的事相关,填其 subtask id,小弟会带上那次的完整记忆(任务描述+思考+工具轨迹+沟通)继续干。通常不用填 —— 系统会按 assignee 自动匹配上次同类任务。' +
+          'executor 可选:默认 worker(内置小弟,进程内);claude-code=用 cmux 开一个 Claude Code 终端会话执行(Sir 明确要求"用 Claude Code 跑/在终端里干/开个终端"时使用,或长任务需要 Sir 围观进度)。终端会话无人值守自动汇报,完成结果会和内置小弟一样进复盘。',
       parameters: Type.Object({
         name: Type.String({ description: '任务名(简短)' }),
         description: Type.String({ description: '任务原始需求描述' }),
@@ -787,6 +788,7 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
           skills: Type.Optional(Type.Array(Type.String(), { description: '挂载的 skill 名列表(可选)' })),
           dependsOn: Type.Optional(Type.Array(Type.String(), { description: '前置子任务名或 1-based 序号（可选，只能依赖前面的子任务）' })),
           resumeSubtaskId: Type.Optional(Type.String({ description: '历史子任务 id(可选,通常留空由系统自动匹配)' })),
+          executor: Type.Optional(Type.Union([Type.Literal('worker'), Type.Literal('claude-code')], { description: '执行载体(可选,默认 worker=内置小弟)。claude-code=用 cmux 开一个 Claude Code 终端会话跑:适合长任务/仓库级改动/Sir 明确要求"用 Claude Code 跑/在终端里干"时。终端会话无人值守并经 MCP 机械回报。' })),
         }), { description: '子任务列表' }),
         ledgerTaskId: Type.Optional(Type.String({ description: '该任务对应的账本任务 id(可选;来源是账本任务时系统通常能自动识别,识别不了再显式填)' })),
       }),
@@ -803,14 +805,16 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
           }
           // 账本挂接(P2 派发闭环):显式 ledgerTaskId > 来源 ticketKey 命中(行云卡/账本任务)→
           // 自动认领挂接;收尾时 ledgerWriteback 按执行单 id 回写。挂接失败不阻塞派单。
+          // platform 按 executor:claude-code → 'claudecode'(与 task-hud 平台名对齐)。
           let ledgerNote = ''
+          const hasCmuxExecutor = params.subtasks.some(s => s.executor === 'claude-code')
           const ledgerTaskId = params.ledgerTaskId
             ?? (origin?.ticketKey ? (await getLedgerTask(userId, origin.ticketKey).catch(() => null))?.id : undefined)
           if (ledgerTaskId) {
             try {
               await claimLedgerTask(userId, ledgerTaskId, {
-                platform: 'jarvis',
-                agentName: `Jarvis·${params.name}`,
+                platform: hasCmuxExecutor ? 'claudecode' : 'jarvis',
+                agentName: hasCmuxExecutor ? `ClaudeCode·${params.name}` : `Jarvis·${params.name}`,
                 workdir: params.subtasks.find(s => s.cwd)?.cwd,
                 jarvisTaskId: task.id,
               })

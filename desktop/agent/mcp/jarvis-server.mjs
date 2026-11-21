@@ -96,6 +96,20 @@ const TOOLS = [
       required: ['question'],
     },
   },
+  {
+    name: 'report_execution',
+    description: '向 jarvis 回报执行状态(被 jarvis 派到本终端的执行者专用,开工/完成/失败都必须调用)。status="progress" 开工心跳;status="completed" 完成(带 result 结果摘要);status="failed" 失败/卡住(带 result 原因)。汇报是机械登记,不等回复,报完即可继续干活或结束会话。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subtaskId: { type: 'string', description: '执行单 ID(派发指令里给的)' },
+        status: { type: 'string', enum: ['progress', 'completed', 'failed'], description: '进度 / 完成 / 失败' },
+        result: { type: 'string', description: '结果摘要或失败原因(completed/failed 必填)' },
+        note: { type: 'string', description: '进度说明(progress 时用)' },
+      },
+      required: ['subtaskId', 'status'],
+    },
+  },
 ]
 
 async function callTool(name, args) {
@@ -126,6 +140,15 @@ async function callTool(name, args) {
     if (!text) throw new Error('question 不能为空')
     const r = await callBridge('/api/mcp/message', { text, from, wait: true, timeoutSeconds: args?.timeoutSeconds })
     return r.reply || r.note || '(无回复)'
+  }
+  if (name === 'report_execution') {
+    const subtaskId = String(args?.subtaskId ?? '').trim()
+    const status = String(args?.status ?? '').trim()
+    if (!subtaskId || !['progress', 'completed', 'failed'].includes(status)) throw new Error('subtaskId 必填,status 必须是 progress|completed|failed')
+    if (status !== 'progress' && !String(args?.result ?? '').trim()) throw new Error('completed/failed 必须带 result(结果摘要或失败原因)')
+    const r = await callBridge('/api/execution/report', { subtaskId, status, result: String(args?.result ?? ''), note: String(args?.note ?? '') })
+    if (!r.ok) throw new Error(r.error || '回报失败')
+    return status === 'progress' ? '已登记开工。继续干活,完成/失败时再报一次。' : '已回报 jarvis,任务循环已更新。可以结束会话了。'
   }
   throw new Error(`未知工具:${name}`)
 }

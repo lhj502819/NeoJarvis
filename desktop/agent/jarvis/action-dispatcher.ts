@@ -1,5 +1,6 @@
 import { createTask, updateTask, addSubTask, getTask, getTaskSummary, listTasks, updateSubTask, getActiveTasks, cleanupStaleTasks } from '../task/manager.js'
 import { ledgerWriteback } from './ledger.js'
+import { dispatchToCmux, registerExternalExecutor, resolveExternalSubtask, getPendingExternal } from '../runtime/cmux-executor.js'
 import { scheduleAllRunnable, handleSubTaskComplete, handleSubTaskFailed, checkTaskCompletion } from '../task/scheduler.js'
 import { listRecipes, getRecipe, incrementUsage } from '../team/registry.js'
 import { dispatchToAgent, interruptAgent, sendToAgent, takeWrittenFiles } from '../a2a/client.js'
@@ -9,6 +10,7 @@ import { bus } from '../a2a/bus.js'
 import { broadcast } from './sse.js'
 import { buildSubtaskEvent } from './subtask-event.js'
 import { sanitizeCwd } from './cwd-guard.js'
+import { getUserWorkspace } from '../shared/user-workspace.js'
 import { consumeArtifact } from './tools.js'
 import { onMessageHandled, onTaskCompleted } from './state.js'
 import { withBrainLock, rawLlmCall } from './llm.js'
@@ -179,8 +181,47 @@ export function parseAction(text: string): ActionResponse | null {
   return null
 }
 
-async function executeSubTask(userId: string, taskId: string, subtaskId: string, description: string, assignee: string, signal: AbortSignal, resumeSubtaskId?: string, domain?: string, cwd?: string, skills?: string[]): Promise<string> {
+/**
+ * Claude Code 终端执行器(cmux):不开 worker 进程,把指令送进 cmux 终端会话,
+ * 挂起等 report_execution 机械回报(resolveExternalSubtask 解开)。超时/取消由登记层负责。
+ * 完成回报的文本会走正常 handleSubTaskComplete → 复盘汇报链路,和内置小弟殊途同归。
+ */
+async function executeViaCmux(userId: string, taskId: string, subtaskId: string, description: string, assignee: string, signal: AbortSignal, cwd?: string): Promise<string> {
+  const safeCwd = sanitizeCwd(cwd) ?? getUserWorkspace(userId)
+  const parentTask = await getTask(userId, taskId)
+  const dispatchDescription = buildDispatchDescription(parentTask?.description, description)
+  const startedAtMs = Date.now()
+  updateSubTask(userId, taskId, subtaskId, { status: 'running', progress: '派发到 cmux Claude Code 终端…' }).catch(() => {})
+  registerRunningTask(userId, taskId, subtaskId, 'claude-code', description, 'adhoc', `ClaudeCode·${assignee}`)
+  broadcast('subtask', JSON.stringify(buildSubtaskEvent({
+    subtaskId, taskId, agentName: `ClaudeCode·${assignee}`, agentType: 'adhoc',
+    taskName: description.slice(0, 60), status: 'running', turnCount: 0, startedAt: startedAtMs,
+  })), userId)
+  try {
+    const result = await new Promise<string>((resolve, reject) => {
+      dispatchToCmux({
+        sessionName: description.slice(0, 40) || subtaskId,
+        cwd: safeCwd,
+        subtaskId,
+        taskDescription: dispatchDescription,
+        parentDescription: parentTask?.description,
+      }).then(res => {
+        broadcast('progress', `🖥️ 已在 cmux 开出 Claude Code 终端「${res.workspaceName}」(无人值守:${res.dangerousMode ? '开' : '关'}),完成会经 report_execution 回报`, userId)
+        registerExternalExecutor({ userId, taskId, subtaskId, resolve, reject }, signal)
+      }).catch(reject)
+    })
+    return result
+  } catch (err) {
+    if (signal.aborted) throw new Error('任务已取消')
+    throw err instanceof Error ? err : new Error(String(err))
+  } finally {
+    unregisterRunningTask(subtaskId)
+  }
+}
+
+async function executeSubTask(userId: string, taskId: string, subtaskId: string, description: string, assignee: string, signal: AbortSignal, resumeSubtaskId?: string, domain?: string, cwd?: string, skills?: string[], executor?: string): Promise<string> {
   if (signal.aborted) throw new Error('任务已取消')
+  if (executor === 'claude-code') return executeViaCmux(userId, taskId, subtaskId, description, assignee, signal, cwd)
 
   const recipe = await getRecipe(userId, assignee)
   const agentId = recipe ? recipe.id : `adhoc-${subtaskId.slice(0, 6)}`
@@ -447,7 +488,15 @@ export async function recoverInterruptedTasks(userId: string): Promise<void> {
   }
 }
 
-export function executeTaskInBackground(userId: string, taskId: string, subtasks: Array<{ name: string; description: string; assignee?: string; resumeSubtaskId?: string; domain?: string; cwd?: string; skills?: string[]; dependsOn?: string[] }>) {
+/** 外部执行者(Claude Code 终端)的进度心跳:记进子任务 progress,不影响挂起状态。 */
+export function noteExternalProgress(subtaskId: string, note: string): boolean {
+  const hit = getPendingExternal(subtaskId)
+  if (!hit) return false
+  updateSubTask(hit.userId, hit.taskId, subtaskId, { progress: `Claude Code:${note}`.slice(0, 200) }).catch(() => {})
+  return true
+}
+
+export function executeTaskInBackground(userId: string, taskId: string, subtasks: Array<{ name: string; description: string; assignee?: string; resumeSubtaskId?: string; domain?: string; cwd?: string; skills?: string[]; dependsOn?: string[]; executor?: string }>) {
   ;(async () => {
     const task = await getTask(userId, taskId)
     if (!task) return
@@ -459,6 +508,7 @@ export function executeTaskInBackground(userId: string, taskId: string, subtasks
     const domainMap = new Map<string, string>()
     const cwdMap = new Map<string, string>()
     const skillsMap = new Map<string, string[]>()
+    const executorMap = new Map<string, string>()
     // dependsOn 解析：支持「前置子任务名」或「1-based 序号」；只能依赖前面已创建的子任务。
     const createdIds: string[] = []
     const idByKey = new Map<string, string>()
@@ -484,12 +534,16 @@ export function executeTaskInBackground(userId: string, taskId: string, subtasks
         domain: st.domain,
         cwd: safeCwd,
         dependsOn: depResult.ids.length ? depResult.ids : undefined,
+        executor: st.executor,
       })
       idByKey.set(st.name, sub.id)
       idByKey.set(String(index + 1), sub.id)
       createdIds.push(sub.id)
       if (st.resumeSubtaskId) {
         resumeMap.set(sub.id, st.resumeSubtaskId)
+      }
+      if (st.executor) {
+        executorMap.set(sub.id, st.executor)
       }
       if (st.domain) domainMap.set(sub.id, st.domain)
       if (safeCwd) cwdMap.set(sub.id, safeCwd)
@@ -515,7 +569,7 @@ export function executeTaskInBackground(userId: string, taskId: string, subtasks
       }
 
       const results = await Promise.allSettled(
-        runnables.map(st => executeSubTask(userId, taskId, st.id, st.description, st.assignee, signal, resumeMap.get(st.id), domainMap.get(st.id), cwdMap.get(st.id), skillsMap.get(st.id)))
+        runnables.map(st => executeSubTask(userId, taskId, st.id, st.description, st.assignee, signal, resumeMap.get(st.id), domainMap.get(st.id), cwdMap.get(st.id), skillsMap.get(st.id), executorMap.get(st.id)))
       )
 
       if (signal.aborted) break

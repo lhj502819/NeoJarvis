@@ -116,6 +116,9 @@ export interface JarvisSettings {
   proactive: { hourlyCap: number }
   morningReport: { at: string; enabled: boolean }
   promotionWatch: { enabled: boolean; intervalMin: number }
+  joydocAuto: { enabled: boolean; threshold: number }
+  /** cmux Claude Code 终端执行器(v0.5):dangerousMode 默认开(无人值守必需),timeoutMin 默认 30 */
+  cmux: { dangerousMode: boolean; timeoutMin: number }
   events: { jdsmeGroups: string[] }
   /** agent 运行时:pi(进程内,默认)| claude(Claude Agent SDK,agent 能力强) */
   runtime: 'pi' | 'claude'
@@ -127,6 +130,8 @@ const DEFAULT_SETTINGS: JarvisSettings = {
   proactive: { hourlyCap: 3 },
   morningReport: { at: '09:00', enabled: true },
   promotionWatch: { enabled: true, intervalMin: 60 },
+  joydocAuto: { enabled: true, threshold: 600 },
+  cmux: { dangerousMode: true, timeoutMin: 30 },
   events: { jdsmeGroups: [] },
   runtime: 'pi',
 }
@@ -158,6 +163,14 @@ export function getSettings(): JarvisSettings {
       if (user?.promotionWatch) s.promotionWatch = {
         enabled: typeof user.promotionWatch.enabled === 'boolean' ? user.promotionWatch.enabled : s.promotionWatch.enabled,
         intervalMin: num(user.promotionWatch.intervalMin, s.promotionWatch.intervalMin),
+      }
+      if (user?.joydocAuto) s.joydocAuto = {
+        enabled: typeof user.joydocAuto.enabled === 'boolean' ? user.joydocAuto.enabled : s.joydocAuto.enabled,
+        threshold: num(user.joydocAuto.threshold, s.joydocAuto.threshold),
+      }
+      if (user?.cmux) s.cmux = {
+        dangerousMode: typeof user.cmux.dangerousMode === 'boolean' ? user.cmux.dangerousMode : s.cmux.dangerousMode,
+        timeoutMin: num(user.cmux.timeoutMin, s.cmux.timeoutMin),
       }
       if (Array.isArray(user?.events?.jdsmeGroups)) s.events.jdsmeGroups = user.events.jdsmeGroups.map(String)
       if (user?.runtime === 'claude' || user?.runtime === 'pi') s.runtime = user.runtime

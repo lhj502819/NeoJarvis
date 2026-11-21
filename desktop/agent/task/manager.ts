@@ -44,7 +44,7 @@ export async function updateTask(userId: string, taskId: string, updates: Partia
   return serverPatch<Task>(userId, `/api/task/${encodeURIComponent(taskId)}`, updates)
 }
 
-export async function addSubTask(userId: string, taskId: string, params: { name: string; description: string; assignee: string; domain?: string; cwd?: string; dependsOn?: string[] }): Promise<SubTask> {
+export async function addSubTask(userId: string, taskId: string, params: { name: string; description: string; assignee: string; domain?: string; cwd?: string; dependsOn?: string[]; executor?: string }): Promise<SubTask> {
   return serverPost<SubTask>(userId, `/api/task/${encodeURIComponent(taskId)}/subtasks`, params)
 }
 

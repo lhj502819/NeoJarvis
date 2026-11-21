@@ -41,6 +41,8 @@ export interface SubTask {
   domain?: string
   /** 门牌号辅料——仅开发/改代码类任务需要，标明去哪个仓库干活。 */
   cwd?: string
+  /** 执行载体:worker=内置小弟(默认,进程内);claude-code=cmux 终端 Claude Code(外部会话,report_execution 回报) */
+  executor?: 'worker' | 'claude-code'
   status: SubTaskStatus
   progress?: string
   result?: string
