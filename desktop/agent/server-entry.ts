@@ -9,7 +9,7 @@
  *
  * 用法:
  *   - Electron 主进程:child_process spawn `tsx desktop/agent/server-entry.ts`
- *   - 独立调试:`npx tsx desktop/agent/server-entry.ts`(需先起 Java 8080)
+ *   - 独立调试:`npx tsx desktop/agent/server-entry.ts`(v0.4 起数据层内置 SQLite,无需 Java)
  */
 import { startJarvisServer } from './jarvis/agent.js'
 import { syncSkillsHub } from './jarvis/skills-hub.js'
@@ -17,7 +17,7 @@ import { syncSkillsHub } from './jarvis/skills-hub.js'
 export function startServerEntry() {
   const skills = syncSkillsHub()
   console.log(`[skills-hub] 已纳入 ${skills.length} 个 skill`)
-  console.log(`[server-entry] 数据代理到 Java (${process.env.JARVIS_SERVER_URL || 'http://localhost:8080'})`)
+  console.log(`[server-entry] 数据层:进程内 SQLite (${process.env.JARVIS_DB_PATH || '~/.jarvis/jarvis.db'})`)
   return startJarvisServer()
 }
 

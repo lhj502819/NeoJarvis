@@ -1,22 +1,14 @@
 import { redactSecrets } from '../shared/redact.js'
 import { serverGet, serverPost } from '../shared/server-client.js'
+import { getChatImageBytes } from '../shared/store.js'
 import type { ChatImage } from '../shared/types.js'
 
 /**
- * v0.3: the conversation data layer no longer touches PostgreSQL directly — it calls the
- * Java server's REST API (ConversationController / ArtifactController). Session reuse/create,
- * id generation and message ordering are all done server-side now. Signatures are unchanged
- * from the old pool-based version; every `userId` is forwarded as X-Internal-User by the
- * server-client.
+ * v0.4: 数据层已从 Java HTTP 切到进程内 SQLite(shared/store.ts),本模块的
+ * serverGet/serverPost 调用经 server-client 本地分发,签名不变。
  */
 
 const MAX_BUFFER_TURNS = 20
-
-/**
- * Base URL for the single endpoint (getChatImage) that returns raw bytes instead of JSON,
- * so it can't go through the JSON-parsing server-client. Kept in sync with server-client.ts.
- */
-const SERVER_URL = process.env.JARVIS_SERVER_URL || 'http://localhost:8080'
 
 export async function addToBuffer(userId: string, role: 'user' | 'jarvis', content: string, artifactId?: string, imageIds?: string[]): Promise<number> {
   // POST /api/conversation/messages appends to the user's latest session (server picks/creates it).
@@ -35,20 +27,10 @@ export async function saveChatImages(userId: string, images: ChatImage[]): Promi
 
 // 按 id 取回图片(供 /api/chat-image/:id)
 export async function getChatImage(userId: string, id: string): Promise<{ mediaType: string; data: string } | null> {
-  // Java GET /api/chat-image/{id} returns the DECODED image bytes with a Content-Type header
-  // (built for the browser), not JSON — so serverGet's JSON.parse can't be used here. We fetch
-  // raw (forwarding the same X-Internal-User header server-client uses), map 404 → null, and
-  // re-encode the body to base64 so the return shape { mediaType, data } is unchanged from PG.
-  const res = await fetch(`${SERVER_URL}/api/chat-image/${encodeURIComponent(id)}`, {
-    headers: { 'X-Internal-User': userId },
-  })
-  if (res.status === 404) return null
-  if (!res.ok) {
-    throw new Error(`server GET /api/chat-image/${id} -> ${res.status} ${res.statusText}`)
-  }
-  const mediaType = res.headers.get('content-type') || 'application/octet-stream'
-  const data = Buffer.from(await res.arrayBuffer()).toString('base64')
-  return { mediaType, data }
+  // v0.4:直接读本地 store(文件/旧 base64 行兼容),返回形状不变。
+  const hit = getChatImageBytes(userId, id)
+  if (!hit) return null
+  return { mediaType: hit.mediaType, data: hit.bytes.toString('base64') }
 }
 
 export async function getRecentConversation(userId: string): Promise<string> {

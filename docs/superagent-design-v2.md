@@ -197,3 +197,18 @@ jarvis 的 create_task(执行单)与账本任务是两个层次:执行单.claim 
 ### 阶段
 P1 账本内核(表+工具+对话记账路径+think 账本摘要卡)→ P2 派发闭环(dispatch 统一入口+回写自动化+waiting_user 联动)→ P3 行云适配器+外部 CLI 兼容 → P4 看板页+HUD sqlite 一次性导入+上报服务端(可选)。
 原型:diagram/jarvis-task-ledger/(集成架构 + 任务管理页)。
+
+## 数据层切换:Java+PG → Node+SQLite(v0.4,2026-11-21)
+
+**动机**:单用户单写者,JVM+PG 常驻太重(四进程栈砍成 TS 单进程);PG 独占能力(pgvector/LISTEN-NOTIFY)零使用。
+
+**做法**:契约保真移植 —— `shared/store.ts`(node:sqlite)承接 Java 全部 TS 消费契约(38+ 端点/14 组资源),
+`shared/server-client.ts` 改进程内分发,**102 个调用点零改动**;错误消息保持 `-> 404` 格式(isNotFound 判空契约)。
+id 格式/summary 拼装/topics 提取/50K 轨迹截断/各表上限/排序全部逐条对齐 Java 服务(迁移证据见 Java 控制器)。
+
+- 密文兼容:api_key_enc/env_enc(AES-256-GCM)与 Java CryptoUtil 逐字节兼容,PG 旧密文原样可解
+- 文件落盘同路径:~/.jarvis/artifacts、~/.jarvis/chat-images(uri=file://)
+- 一次性迁移:desktop/scripts/migrate-pg-to-sqlite.mts(psql row_to_json → SQLite),4,978 行/20 表全量迁入
+- 单写者纪律:只有 TS 进程开 ~/.jarvis/jarvis.db(WAL);外部 CLI/task-hud/Electron 走 HTTP 不碰库文件
+- 验证:20 个 store 契约测试 + 全量 293/293;凭证解密/对话史/游标/定时任务经新栈实测
+- **回滚开关**:设 JARVIS_SERVER_URL 即切回 Java HTTP(server/ 代码冻结保留);PG 由 brew services 停止
