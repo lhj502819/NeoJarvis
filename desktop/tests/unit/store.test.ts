@@ -285,3 +285,19 @@ describe('ledger 端到端(走 store 的文档表)', () => {
     expect(items.items[0].key).toBe('local:aaa')
   })
 })
+
+describe('skills/mcp prefs(启禁黑名单,toggle 幂等)', () => {
+  it('默认空;toggle 禁用→有行;再启用→删行;mcp 带 code', async () => {
+    expect((await rpc<{ disabled: string[] }>('GET', '/api/skills/prefs')).disabled).toEqual([])
+    await rpc('POST', '/api/skills/deep-research/toggle', { enabled: false })
+    await rpc('POST', '/api/skills/deep-research/toggle', { enabled: false })   // 幂等
+    expect((await rpc<{ disabled: string[] }>('GET', '/api/skills/prefs')).disabled).toEqual(['deep-research'])
+    await rpc('POST', '/api/skills/deep-research/toggle', { enabled: true })
+    expect((await rpc<{ disabled: string[] }>('GET', '/api/skills/prefs')).disabled).toEqual([])
+    expect((await rpc<{ code: number; disabled: string[] }>('GET', '/api/mcp/prefs')).code).toBe(0)
+    await rpc('POST', '/api/mcp/semple/toggle', { enabled: false })
+    expect((await rpc<{ disabled: string[] }>('GET', '/api/mcp/prefs')).disabled).toEqual(['semple'])
+    await rpc('POST', '/api/mcp/semple/toggle', { enabled: true })
+    expect((await rpc<{ disabled: string[] }>('GET', '/api/mcp/prefs')).disabled).toEqual([])
+  })
+})

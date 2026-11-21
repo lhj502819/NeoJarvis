@@ -1289,6 +1289,26 @@ export function dispatch(userId: string, method: string, rawPath: string, body?:
     if (method === 'PATCH') return ok(hStatePatch(userId, b))
   }
 
+  // /api/skills prefs + /api/mcp prefs(启禁黑名单:有行=禁用;toggle 幂等 upsert/delete)
+  if (seg[0] === 'api' && seg[1] === 'skills' && seg.length === 3 && seg[2] === 'prefs' && method === 'GET') {
+    const rows = getDb().prepare('SELECT skill_name FROM jarvis_skill_prefs WHERE user_id = ?').all(userId) as Row[]
+    return ok({ disabled: rows.map(r => r.skill_name) })
+  }
+  if (seg[0] === 'api' && seg[1] === 'skills' && seg.length === 4 && seg[3] === 'toggle' && method === 'POST') {
+    if (b.enabled) getDb().prepare('DELETE FROM jarvis_skill_prefs WHERE user_id = ? AND skill_name = ?').run(userId, seg[2])
+    else getDb().prepare('INSERT INTO jarvis_skill_prefs (user_id, skill_name) VALUES (?, ?) ON CONFLICT(user_id, skill_name) DO NOTHING').run(userId, seg[2])
+    return ok({ ok: true })
+  }
+  if (seg[0] === 'api' && seg[1] === 'mcp' && seg.length === 3 && seg[2] === 'prefs' && method === 'GET') {
+    const rows = getDb().prepare('SELECT mcp_name FROM jarvis_mcp_prefs WHERE user_id = ?').all(userId) as Row[]
+    return ok({ code: 0, disabled: rows.map(r => r.mcp_name) })
+  }
+  if (seg[0] === 'api' && seg[1] === 'mcp' && seg.length === 4 && seg[3] === 'toggle' && method === 'POST') {
+    if (b.enabled) getDb().prepare('DELETE FROM jarvis_mcp_prefs WHERE user_id = ? AND mcp_name = ?').run(userId, seg[2])
+    else getDb().prepare('INSERT INTO jarvis_mcp_prefs (user_id, mcp_name) VALUES (?, ?) ON CONFLICT(user_id, mcp_name) DO NOTHING').run(userId, seg[2])
+    return ok({ ok: true })
+  }
+
   // /api/docs/{kind}[/{key}]
   if (seg[0] === 'api' && seg[1] === 'docs' && seg.length >= 3) {
     const kind = seg[2]
