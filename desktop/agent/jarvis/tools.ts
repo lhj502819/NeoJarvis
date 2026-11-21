@@ -23,6 +23,12 @@ import {
 } from './agent-profile.js'
 import { sendJdMe, createJoyDoc } from '../events/sources/jdsme.js'
 import { peekCurrentOrigin, setTaskOrigin } from './task-origin.js'
+import {
+  addLedgerTask, listLedgerTasks, getLedgerTask, updateLedgerTask, claimLedgerTask,
+  addLedgerArtifact, addLedgerTodo, listReleaseTodos, completeLedgerTodo,
+  LEDGER_STATUS_LABEL, LEDGER_BOARD_ORDER,
+  type LedgerStatus, type LedgerSource, type LedgerPriority,
+} from './ledger.js'
 import { readResource, RESOURCE_GRAMMAR } from './context-resources.js'
 import { subscribeTask, unsubscribeTaskEverywhere } from '../a2a/threads.js'
 import {
@@ -196,6 +202,179 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
             return { content: [{ type: 'text', text: '未找到该任务' }], details: {} }
           }
           return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }], details: {} }
+      },
+    }),
+
+    // ═══ 任务账本(行云/本地/京ME 统一入账;记账 ≠ 派发)═══
+    defineTool({
+      name: 'add_task',
+      label: 'Add Ledger Task',
+      description: '把一件事记入任务账本(待启动),**只记账、不派发** —— 适合"记个任务/先排一下/下周再弄"这类确立了意图但不必立即执行的活。' +
+          '执行仍走 create_task;账本任务之后由 Sir 在看板点派发或说"开始干"。' +
+          'source 一般留空(系统按对话来源自动归属);行云任务由同步入账,不要手工建。',
+      parameters: Type.Object({
+        title: Type.String({ description: '任务标题(简短可识别)' }),
+        description: Type.Optional(Type.String({ description: '具体诉求/背景(可选)' })),
+        priority: Type.Optional(Type.Union([Type.Literal('high'), Type.Literal('medium'), Type.Literal('low')], { description: '优先级(默认中)' })),
+        source: Type.Optional(Type.String({ description: '来源:local(默认)| xingyun | jdsme;一般留空' })),
+        externalRef: Type.Optional(Type.String({ description: '来源外部 id(行云 cardId 等);同 ref 重复记账=更新' })),
+      }),
+      execute: async (_toolCallId, params) => {
+          try {
+            const task = await addLedgerTask(userId, {
+              title: params.title,
+              ...(params.description ? { description: params.description } : {}),
+              ...(params.priority ? { priority: params.priority as LedgerPriority } : {}),
+              ...(params.source ? { source: params.source as LedgerSource } : {}),
+              ...(params.externalRef ? { externalRef: params.externalRef } : {}),
+            })
+            return { content: [{ type: 'text', text: `已记账「${task.title}」(${task.id})→ 账本「${LEDGER_STATUS_LABEL[task.status]}」。只入账未派发;要现在开始干请用 create_task。` }], details: {} }
+          } catch (err) {
+            return { content: [{ type: 'text', text: `记账失败:${err instanceof Error ? err.message : String(err)}` }], details: {} }
+          }
+      },
+    }),
+
+    defineTool({
+      name: 'list_ledger_tasks',
+      label: 'List Ledger Tasks',
+      description: '查看任务账本列表(行云/本地/京ME 统一账本,含各状态泳道)。默认只看未关闭(待启动/执行中/待我处理/待联调/待验证/待上线)。',
+      parameters: Type.Object({
+        status: Type.Optional(Type.String({ description: `可选:按状态筛选(${LEDGER_BOARD_ORDER.join('|')})` })),
+        source: Type.Optional(Type.String({ description: '可选:local | xingyun | jdsme' })),
+        includeClosed: Type.Optional(Type.Boolean({ description: '是否含已完成/搁置(默认 false)' })),
+      }),
+      execute: async (_toolCallId, params) => {
+          try {
+            const tasks = await listLedgerTasks(userId, {
+              ...(params.status ? { status: params.status as LedgerStatus } : {}),
+              ...(params.source ? { source: params.source as LedgerSource } : {}),
+              ...(params.includeClosed ? { includeClosed: true } : {}),
+            })
+            const lines = tasks.map(t => {
+              const claim = t.claims.find(c => !c.endedAt) ?? t.claims.at(-1)
+              return `${t.id} | ${LEDGER_STATUS_LABEL[t.status]} | ${t.title} | ${claim ? `${claim.platform}·${claim.agentName}` : '未认领'}${t.branch ? ` | ${t.branch}` : ''}`
+            })
+            return { content: [{ type: 'text', text: lines.length ? lines.join('\n') : '(账本里没有匹配的任务)' }], details: {} }
+          } catch (err) {
+            return { content: [{ type: 'text', text: `查询失败:${err instanceof Error ? err.message : String(err)}` }], details: {} }
+          }
+      },
+    }),
+
+    defineTool({
+      name: 'get_ledger_task',
+      label: 'Get Ledger Task',
+      description: '查看账本任务完整详情:描述、认领历史(当前执行/最近执行)、产物、上线待办、备注。',
+      parameters: Type.Object({
+        taskId: Type.String({ description: '账本任务 id(如 local:xxxx / xingyun:6571210)' }),
+      }),
+      execute: async (_toolCallId, params) => {
+          const task = await getLedgerTask(userId, params.taskId)
+          if (!task) return { content: [{ type: 'text', text: `账本任务 ${params.taskId} 不存在` }], details: {} }
+          return { content: [{ type: 'text', text: JSON.stringify(task, null, 2) }], details: {} }
+      },
+    }),
+
+    defineTool({
+      name: 'update_ledger_task',
+      label: 'Update Ledger Task',
+      description: '更新账本任务的状态/优先级/分支等。**纪律(系统硬性拒绝,不用尝试)**:已完成(done)、搁置(shelved)、待上线(ready_for_release)仅 Sir 可设置 —— 需要时请 Sir 在看板或对话里亲自确认。' +
+          '你可以设置:执行中/待我处理/待联调/待验证。小弟反问卡住时置 waiting_user;收尾最高只到 待验证。',
+      parameters: Type.Object({
+        taskId: Type.String({ description: '账本任务 id' }),
+        status: Type.Optional(Type.String({ description: `目标状态(${LEDGER_BOARD_ORDER.join('|')})` })),
+        priority: Type.Optional(Type.String({ description: 'high | medium | low' })),
+        branch: Type.Optional(Type.String({ description: '工作分支(传空清除)' })),
+        note: Type.Optional(Type.String({ description: '状态变更备注(可选,会记入任务备注)' })),
+      }),
+      execute: async (_toolCallId, params) => {
+          if (!params.status && !params.priority && params.branch === undefined) {
+            return { content: [{ type: 'text', text: '至少提供 status / priority / branch 中一项。' }], details: {} }
+          }
+          try {
+            const task = await updateLedgerTask(userId, params.taskId, {
+              ...(params.status ? { status: params.status as LedgerStatus } : {}),
+              ...(params.priority ? { priority: params.priority as LedgerPriority } : {}),
+              ...(params.branch !== undefined ? { branch: params.branch } : {}),
+            }, { actor: 'agent', ...(params.note ? { note: params.note } : {}) })
+            return { content: [{ type: 'text', text: `「${task.title}」→ ${LEDGER_STATUS_LABEL[task.status]}${params.note ? `(备注:${params.note})` : ''}` }], details: {} }
+          } catch (err) {
+            return { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], details: {} }
+          }
+      },
+    }),
+
+    defineTool({
+      name: 'add_ledger_artifact',
+      label: 'Add Ledger Artifact',
+      description: '给账本任务登记产物(链接/文件)。执行收尾时把 JoySpace 文档、仓库分支等最终可复用的产物登记上去,看板和详情页可见。',
+      parameters: Type.Object({
+        taskId: Type.String({ description: '账本任务 id' }),
+        kind: Type.Union([Type.Literal('link'), Type.Literal('file')], { description: '产物类型' }),
+        name: Type.String({ description: '产物名(如"死锁分析")' }),
+        url: Type.Optional(Type.String({ description: 'link 型:链接地址' })),
+        filePath: Type.Optional(Type.String({ description: 'file 型:本机绝对路径' })),
+        description: Type.Optional(Type.String({ description: '一句话说明(可选)' })),
+      }),
+      execute: async (_toolCallId, params) => {
+          if (params.kind === 'link' && !params.url) return { content: [{ type: 'text', text: 'link 型产物必须给 url。' }], details: {} }
+          if (params.kind === 'file' && !params.filePath) return { content: [{ type: 'text', text: 'file 型产物必须给 filePath。' }], details: {} }
+          try {
+            const art = await addLedgerArtifact(userId, params.taskId, {
+              kind: params.kind, name: params.name,
+              ...(params.url ? { url: params.url } : {}),
+              ...(params.filePath ? { filePath: params.filePath } : {}),
+              ...(params.description ? { description: params.description } : {}),
+            })
+            return { content: [{ type: 'text', text: `已登记产物「${art.name}」(${art.id})。` }], details: {} }
+          } catch (err) {
+            return { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], details: {} }
+          }
+      },
+    }),
+
+    defineTool({
+      name: 'ledger_todo',
+      label: 'Ledger Release Todo',
+      description: '账本上线待办管理。action=create:登记一条上线待办(一待办一个可确认的动作;重复登记用同一 idempotencyKey 幂等);' +
+          'action=complete:完成/重开一条(只有动作真实完成后才能 completed=true);action=list:跨任务汇总未完成待办(上线前检查用)。',
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('list'), Type.Literal('create'), Type.Literal('complete')], { description: '动作' }),
+        taskId: Type.Optional(Type.String({ description: '账本任务 id(create/complete 必填)' })),
+        todoId: Type.Optional(Type.String({ description: '待办 id(complete 必填)' })),
+        content: Type.Optional(Type.String({ description: '待办内容(create 必填)' })),
+        category: Type.Optional(Type.String({ description: '分类:数据库/配置/部署/监控告警/灰度验证/回滚准备/前端对接等' })),
+        dueDate: Type.Optional(Type.String({ description: '截止日期 YYYY-MM-DD(可选)' })),
+        idempotencyKey: Type.Optional(Type.String({ description: '幂等键(可重复流程建议提供,防 hook 重试重复登记)' })),
+        completed: Type.Optional(Type.Boolean({ description: 'complete 动作:true 完成 / false 重开' })),
+        completionNote: Type.Optional(Type.String({ description: '完成说明(可选)' })),
+      }),
+      execute: async (_toolCallId, params) => {
+          try {
+            if (params.action === 'list') {
+              const rows = await listReleaseTodos(userId, { completed: params.completed ?? false })
+              if (rows.length === 0) return { content: [{ type: 'text', text: '(当前没有未完成的上线待办;这只代表账本记录,不能替代发布门禁)' }], details: {} }
+              const lines = rows.map(r => `${r.task.id} 「${r.task.title}」 ${LEDGER_STATUS_LABEL[r.task.status]} | ${r.todo.content}${r.todo.category ? ` [${r.todo.category}]` : ''}${r.todo.dueDate ? ` 截止 ${r.todo.dueDate}` : ''}`)
+              return { content: [{ type: 'text', text: lines.join('\n') }], details: {} }
+            }
+            if (!params.taskId) return { content: [{ type: 'text', text: 'create/complete 需要 taskId。' }], details: {} }
+            if (params.action === 'create') {
+              if (!params.content) return { content: [{ type: 'text', text: 'create 需要 content。' }], details: {} }
+              const { todo, deduped } = await addLedgerTodo(userId, params.taskId, {
+                content: params.content,
+                ...(params.category ? { category: params.category } : {}),
+                ...(params.dueDate ? { dueDate: params.dueDate } : {}),
+                ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
+              })
+              return { content: [{ type: 'text', text: `${deduped ? '已存在(幂等跳过)' : '已登记'}上线待办「${todo.content}」(${todo.id})。` }], details: {} }
+            }
+            if (!params.todoId) return { content: [{ type: 'text', text: 'complete 需要 todoId。' }], details: {} }
+            await completeLedgerTodo(userId, params.taskId, params.todoId, params.completed ?? true, params.completionNote)
+            return { content: [{ type: 'text', text: `待办 ${params.todoId} → ${params.completed ?? true ? '已完成' : '已重开'}。` }], details: {} }
+          } catch (err) {
+            return { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], details: {} }
+          }
       },
     }),
 
@@ -609,6 +788,7 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
           dependsOn: Type.Optional(Type.Array(Type.String(), { description: '前置子任务名或 1-based 序号（可选，只能依赖前面的子任务）' })),
           resumeSubtaskId: Type.Optional(Type.String({ description: '历史子任务 id(可选,通常留空由系统自动匹配)' })),
         }), { description: '子任务列表' }),
+        ledgerTaskId: Type.Optional(Type.String({ description: '该任务对应的账本任务 id(可选;来源是账本任务时系统通常能自动识别,识别不了再显式填)' })),
       }),
       execute: async (_toolCallId, params) => {
           const task = await createTask(userId, params.name, params.description)
@@ -621,10 +801,28 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
             await setTaskOrigin(userId, task.id, origin).catch(() => {})
             await subscribeTask(userId, task.id, origin).catch(() => {})
           }
+          // 账本挂接(P2 派发闭环):显式 ledgerTaskId > 来源 ticketKey 命中(行云卡/账本任务)→
+          // 自动认领挂接;收尾时 ledgerWriteback 按执行单 id 回写。挂接失败不阻塞派单。
+          let ledgerNote = ''
+          const ledgerTaskId = params.ledgerTaskId
+            ?? (origin?.ticketKey ? (await getLedgerTask(userId, origin.ticketKey).catch(() => null))?.id : undefined)
+          if (ledgerTaskId) {
+            try {
+              await claimLedgerTask(userId, ledgerTaskId, {
+                platform: 'jarvis',
+                agentName: `Jarvis·${params.name}`,
+                workdir: params.subtasks.find(s => s.cwd)?.cwd,
+                jarvisTaskId: task.id,
+              })
+              ledgerNote = `\n账本任务 ${ledgerTaskId} 已认领 → 执行中(收尾自动回写状态)。`
+            } catch (err) {
+              console.log(`[ledger] 派单挂接失败(不阻塞): ${err instanceof Error ? err.message : String(err)}`)
+            }
+          }
           const { executeTaskInBackground } = await import('./action-dispatcher.js')
           executeTaskInBackground(userId, task.id, params.subtasks)
           const list = params.subtasks.map((st, i) => `  ${i + 1}. ${st.name}（${st.assignee}）`).join('\n')
-          return { content: [{ type: 'text', text: `已创建任务「${params.name}」(${task.id})并派发执行:\n${list}\n有进展会通知 Sir。` }], details: {} }
+          return { content: [{ type: 'text', text: `已创建任务「${params.name}」(${task.id})并派发执行:\n${list}\n有进展会通知 Sir。${ledgerNote}` }], details: {} }
       },
     }),
 

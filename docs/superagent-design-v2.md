@@ -165,3 +165,35 @@ worker 读边界 redact 补全（跨任务/决策不可见）；`conversation` �
   PATH 旧 CLI 版本握手不匹配、cwd 不存在报误导性 failed to launch(先 mkdir)。
 - **【待办】队列面板**(Dashboard 侧栏,MonitorPanel 同级):①运行中任务 + 排队的后台消息(orchestrator 暴露 GET /api/queue);②待审批前 3 条(复用 /api/approvals);③事件源心跳(上次轮询/游标/放行与过滤计数,记 source-instance 或 health 文档)。用户已确认要做,排在功能验证之后。
 - 行云轮询默认关闭(enabled+sprintId 需在配置页→事件源里开启);审批模式默认 approval。
+
+## 任务账本(task ledger)—— task-hud 内核收编(2026-11-21 定稿)
+
+**定位**:搬 task-hud 的「通用任务账本 + 派发模型」内核,行云降级为来源适配器之一。
+jarvis 缺口:①口头任务无着落点(接单门槛不满足只反问,任务即丢);②记账与派发耦合(create_task 即派,没有"记下来稍后干")。
+
+### 数据模型(PG,勿写 JSON)
+- **tasks**:id / source('xingyun'|'local'|'jdsme'|…,来源是字段不是分表)/ external_ref(行云 cardId)/ title / description / priority / status / branch / workdir / created_at / updated_at。本地临时任务 id 前缀 `local:`,行云任务 external_ref=cardId。
+- **claims**:task_id / claim_id / platform('jarvis'|'codex'|'claudecode'|…)/ agent_name / workdir / branch / started_at / ended_at。一次执行一条;**写入权与认领结束解耦**(照搬 HUD:认领结束后仍可用 claim_id 补记,作废仅发生在重认领/解绑)。
+- **artifacts / release_todos / notes**:task_id 关联;待办含 category / due_date / **idempotency_key**(防 hook 重试重复)。
+
+### 状态机(HUD 原样,纪律做进代码而非提示词)
+`todo → in_progress → ready_for_integration → verifying → ready_for_release → done`;`waiting_user`(任意阶段,联动反问);`shelved`(出口,仅 Sir)。
+**代码层硬约束**:done / shelved 只接受用户操作,模型工具调用直接拒绝;Agent 收尾最高 ready_for_integration / verifying。
+
+### 记账 ≠ 派发(核心纪律)
+`add_task` 只入账(todo);`ledger.dispatch(taskId)` 统一派发入口 → 建执行单 → dispatchToAgent → claim。
+触发方式:看板 ⚡ / 对话"开始干" / 京ME 里说一声 / (可选)晨报自动派高优。
+**接单门槛新增第四出路**:意图确立但不急于现在干 → 先记账不派发,看板等 Sir 挑时机。
+
+### 派发闭环(执行层是 jarvis 已有资产,HUD 从来没有)
+dispatch → claim(platform='jarvis',agent_name=`Jarvis·<会话名>`)→ 执行(**ticketKey 接力复用**:`xingyun:<cardId>` 即账本外键,无需改)→ 收尾回写:
+completed → ready_for_integration;反问/handback → waiting_user;产物登记(add_task_artifact);上线待办提取(add_release_todo);**永不自动 done**。
+jarvis 的 create_task(执行单)与账本任务是两个层次:执行单.claim → 账本任务,不合并。
+
+### 来源适配器
+- **行云**:迭代同步(sync_current_iteration 语义:我创建/处理/负责 的未完成并集,只读不回写)+ 卡事件 upsert;接口细节抄 task-hud `xingyun-client.mjs`。
+- **对话**:think 工具 `add_task`;**京ME**:群里"帮我把X办了/记个任务";**看板**:web 任务管理页(类 HUD 泳道);**外部 CLI**:jarvis-server.mjs 加账本工具,Codex/Claude Code 经 MCP 认领同一账本(jarvis 小弟只是众多 agent 之一)。
+
+### 阶段
+P1 账本内核(表+工具+对话记账路径+think 账本摘要卡)→ P2 派发闭环(dispatch 统一入口+回写自动化+waiting_user 联动)→ P3 行云适配器+外部 CLI 兼容 → P4 看板页+HUD sqlite 一次性导入+上报服务端(可选)。
+原型:diagram/jarvis-task-ledger/(集成架构 + 任务管理页)。

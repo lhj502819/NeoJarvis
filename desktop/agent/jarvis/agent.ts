@@ -24,6 +24,7 @@ import { dashboardRoutes } from './routes/dashboard.js'
 import { agentRoutes } from './routes/agent.js'
 import { configRoutes } from './routes/config.js'
 import { timelineRoutes } from './routes/timeline.js'
+import { ledgerRoutes } from './routes/ledger.js'
 import { approvalRoutes } from './routes/approvals.js'
 import { mcpBridgeRoutes } from './routes/mcp-bridge.js'
 import { getBridgeToken, BRIDGE_TOKEN_PATH } from '../mcp/bridge-token.js'
@@ -150,6 +151,7 @@ export function startJarvisServer(): express.Express {
   app.use(agentRoutes())
   app.use(configRoutes())
   app.use(timelineRoutes())
+  app.use(ledgerRoutes())
   app.use(approvalRoutes())
 
   // persona 配置缓存:监听前加载(旧文件导入 + 文档表读取),watchdog/events 起来前就绪(P4)

@@ -1,0 +1,334 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1560 1180">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.5"/>
+    </pattern>
+    <marker id="arrow" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+      <polygon points="0 0, 9 3, 0 6" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="9" markerHeight="6" refX="8" refY="3" orient="auto">
+      <polygon points="0 0, 9 3, 0 6" fill="#fb923c"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'JetBrains Mono','Noto Sans SC','PingFang SC',sans-serif; }
+    .pgtitle { font-size: 17px; font-weight: 700; fill: white; }
+    .sub { font-size: 9.5px; fill: #94a3b8; }
+    .colname { font-size: 11.5px; font-weight: 700; }
+    .cardtitle { font-size: 11px; font-weight: 600; fill: white; }
+    .cardmeta { font-size: 8.5px; fill: #94a3b8; }
+    .claim { font-size: 9px; fill: #60a5fa; }
+    .badge-t { font-size: 7.5px; font-weight: 600; }
+    .drawer-label { font-size: 9px; font-weight: 700; fill: #64748b; }
+    .btn-t { font-size: 10px; font-weight: 600; fill: white; }
+    .note { font-size: 8px; fill: #94a3b8; }
+  </style>
+
+  <rect width="100%" height="100%" fill="#0f172a"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
+
+  <!-- ═══ 侧栏 ═══ -->
+  <rect x="20" y="20" width="64" height="1130" rx="10" fill="rgba(30,41,59,0.5)" stroke="#1e293b"/>
+  <g text-anchor="middle">
+    <circle cx="52" cy="46" r="14" fill="rgba(59,130,246,0.3)" stroke="#60a5fa"/>
+    <text x="52" y="51" font-size="10" fill="white" font-weight="700">J</text>
+    <rect x="32" y="330" width="40" height="40" rx="8" fill="rgba(59,130,246,0.3)" stroke="#60a5fa"/>
+    <text x="52" y="355" font-size="10" fill="#60a5fa" font-weight="600">账</text>
+    <rect x="32" y="380" width="40" height="40" rx="8" fill="none"/>
+    <text x="52" y="405" font-size="10" fill="#64748b">对</text>
+    <rect x="32" y="430" width="40" height="40" rx="8" fill="none"/>
+    <text x="52" y="455" font-size="10" fill="#64748b">运</text>
+    <rect x="32" y="480" width="40" height="40" rx="8" fill="none"/>
+    <text x="52" y="505" font-size="10" fill="#64748b">插</text>
+    <rect x="32" y="530" width="40" height="40" rx="8" fill="none"/>
+    <text x="52" y="555" font-size="10" fill="#64748b">定</text>
+    <circle cx="52" cy="1110" r="12" fill="rgba(30,41,59,0.8)" stroke="#475569"/>
+    <text x="52" y="1114" font-size="8" fill="#94a3b8">Sir</text>
+  </g>
+
+  <!-- ═══ 页头 ═══ -->
+  <text x="110" y="52" class="pgtitle">任务账本</text>
+  <text x="110" y="72" class="sub">17 个任务 · 2 个执行中 · 1 个待我处理 · 上线待办 4 条未完成</text>
+
+  <!-- 搜索 -->
+  <rect x="400" y="36" width="240" height="28" rx="6" fill="rgba(30,41,59,0.6)" stroke="#334155"/>
+  <text x="414" y="55" class="note">🔍 按任务名模糊搜索(中文/忽略大小写/多关键词)</text>
+  <!-- 筛选 chips -->
+  <g font-size="9" text-anchor="middle">
+    <rect x="660" y="38" width="52" height="24" rx="12" fill="rgba(59,130,246,0.3)" stroke="#60a5fa"/>
+    <text x="686" y="54" fill="#60a5fa">全部</text>
+    <rect x="720" y="38" width="56" height="24" rx="12" fill="rgba(30,41,59,0.6)" stroke="#334155"/>
+    <text x="748" y="54" fill="#94a3b8">行云</text>
+    <rect x="784" y="38" width="56" height="24" rx="12" fill="rgba(30,41,59,0.6)" stroke="#334155"/>
+    <text x="812" y="54" fill="#94a3b8">本地</text>
+    <rect x="848" y="38" width="56" height="24" rx="12" fill="rgba(30,41,59,0.6)" stroke="#334155"/>
+    <text x="876" y="54" fill="#94a3b8">京ME</text>
+  </g>
+  <!-- 右侧按钮 -->
+  <rect x="1230" y="36" width="112" height="28" rx="6" fill="rgba(30,41,59,0.6)" stroke="#334155"/>
+  <text x="1286" y="55" class="btn-t" fill="#94a3b8" text-anchor="middle" font-size="9.5">⟳ 行云同步</text>
+  <rect x="1354" y="36" width="128" height="28" rx="6" fill="rgba(59,130,246,0.3)" stroke="#60a5fa"/>
+  <text x="1418" y="55" class="btn-t" fill="#60a5fa" text-anchor="middle" font-size="9.5">＋ 新建任务</text>
+
+  <!-- ═══ 泳道看板 ═══ -->
+  <!-- 列头 -->
+  <g>
+    <circle cx="120" cy="128" r="5" fill="#94a3b8"/><text x="132" y="132" class="colname" fill="#94a3b8">待启动</text><text x="188" y="132" class="note">3</text>
+    <circle cx="322" cy="128" r="5" fill="#60a5fa"/><text x="334" y="132" class="colname" fill="#60a5fa">执行中</text><text x="390" y="132" class="note">2</text>
+    <circle cx="524" cy="128" r="5" fill="#fbbf24"/><text x="536" y="132" class="colname" fill="#fbbf24">待我处理</text><text x="600" y="132" class="note">2</text>
+    <circle cx="726" cy="128" r="5" fill="#22d3ee"/><text x="738" y="132" class="colname" fill="#22d3ee">待联调</text><text x="792" y="132" class="note">1</text>
+    <circle cx="928" cy="128" r="5" fill="#a78bfa"/><text x="940" y="132" class="colname" fill="#a78bfa">待验证</text><text x="994" y="132" class="note">1</text>
+    <circle cx="1130" cy="128" r="5" fill="#34d399"/><text x="1142" y="132" class="colname" fill="#34d399">待上线</text><text x="1196" y="132" class="note">2</text>
+    <circle cx="1332" cy="128" r="5" fill="#64748b"/><text x="1344" y="132" class="colname" fill="#64748b">已完成</text><text x="1398" y="132" class="note">1</text>
+  </g>
+  <line x1="110" y1="142" x2="1512" y2="142" stroke="#1e293b"/>
+
+  <!-- ── 列1 待启动 ── -->
+  <g>
+    <rect x="114" y="156" width="182" height="92" rx="8" fill="#0f172a"/>
+    <rect x="114" y="156" width="182" height="92" rx="8" fill="rgba(8,51,68,0.35)" stroke="#22d3ee" stroke-width="1.2"/>
+    <rect x="122" y="164" width="86" height="15" rx="7.5" fill="rgba(8,51,68,0.6)"/><text x="165" y="175" class="badge-t" fill="#22d3ee" text-anchor="middle">行云·6571210</text>
+    <circle cx="284" cy="171" r="4" fill="#fb7185"/><text x="284" y="184" class="note" text-anchor="middle" font-size="6.5" fill="#fb7185">高</text>
+    <text x="122" y="196" class="cardtitle">百补团拼团加速包</text>
+    <text x="122" y="214" class="cardmeta">未认领 · PRD 已关联</text>
+    <text x="122" y="232" class="note">记账 11-19 · 意图确立,择机派发</text>
+    <circle cx="284" cy="240" r="10" fill="rgba(251,191,36,0.2)" stroke="#fbbf24"/>
+    <polygon points="281,236 288,240 281,244" fill="#fbbf24"/>
+  </g>
+  <g>
+    <rect x="114" y="258" width="182" height="80" rx="8" fill="#0f172a"/>
+    <rect x="114" y="258" width="182" height="80" rx="8" fill="rgba(6,78,59,0.35)" stroke="#34d399" stroke-width="1.2"/>
+    <rect x="122" y="266" width="44" height="15" rx="7.5" fill="rgba(6,78,59,0.6)"/><text x="144" y="277" class="badge-t" fill="#34d399" text-anchor="middle">本地</text>
+    <circle cx="284" cy="273" r="4" fill="#fbbf24"/>
+    <text x="122" y="298" class="cardtitle">PRD 导出 JoySpace 优化</text>
+    <text x="122" y="316" class="cardmeta">未认领 · Sir 口头任务</text>
+    <text x="122" y="330" class="note">记账 11-21</text>
+  </g>
+  <g>
+    <rect x="114" y="348" width="182" height="80" rx="8" fill="#0f172a"/>
+    <rect x="114" y="348" width="182" height="80" rx="8" fill="rgba(76,29,149,0.35)" stroke="#a78bfa" stroke-width="1.2"/>
+    <rect x="122" y="356" width="78" height="15" rx="7.5" fill="rgba(76,29,149,0.6)"/><text x="161" y="367" class="badge-t" fill="#a78bfa" text-anchor="middle">京ME·群</text>
+    <circle cx="284" cy="363" r="4" fill="#94a3b8"/>
+    <text x="122" y="388" class="cardtitle">监控告警接京ME通知</text>
+    <text x="122" y="406" class="cardmeta">未认领 · 群里说"记个任务"</text>
+    <text x="122" y="420" class="note">记账 11-19</text>
+  </g>
+  <text x="205" y="465" class="note" text-anchor="middle">▾ 任意阶段可回退执行中(返工)</text>
+
+  <!-- ── 列2 执行中 ── -->
+  <g>
+    <rect x="316" y="156" width="182" height="104" rx="8" fill="#0f172a"/>
+    <rect x="316" y="156" width="182" height="104" rx="8" fill="rgba(8,51,68,0.35)" stroke="#22d3ee" stroke-width="1.5"/>
+    <rect x="324" y="164" width="86" height="15" rx="7.5" fill="rgba(8,51,68,0.6)"/><text x="367" y="175" class="badge-t" fill="#22d3ee" text-anchor="middle">行云·6582759</text>
+    <circle cx="486" cy="171" r="4" fill="#fb7185"/><text x="486" y="184" class="note" text-anchor="middle" font-size="6.5" fill="#fb7185">高</text>
+    <text x="324" y="196" class="cardtitle">trd_plugin 死锁根治</text>
+    <text x="324" y="214" class="claim">▸ 当前执行 Jarvis·死锁排查</text>
+    <text x="324" y="230" class="cardmeta">分支 fix/deadlock-root · 产物 2</text>
+    <text x="324" y="246" class="note">认领 11-20 14:32 · 轮次 12</text>
+  </g>
+  <g>
+    <rect x="316" y="270" width="182" height="92" rx="8" fill="#0f172a"/>
+    <rect x="316" y="270" width="182" height="92" rx="8" fill="rgba(6,78,59,0.35)" stroke="#34d399" stroke-width="1.2"/>
+    <rect x="324" y="278" width="44" height="15" rx="7.5" fill="rgba(6,78,59,0.6)"/><text x="346" y="289" class="badge-t" fill="#34d399" text-anchor="middle">本地</text>
+    <circle cx="486" cy="285" r="4" fill="#fbbf24"/>
+    <text x="324" y="310" class="cardtitle">PG 向量表迁移</text>
+    <text x="324" y="328" class="claim">▸ 当前执行 Codex·迁移脚本</text>
+    <text x="324" y="344" class="cardmeta">产物 1</text>
+  </g>
+
+  <!-- ── 列3 待我处理 ── -->
+  <g>
+    <rect x="518" y="156" width="182" height="110" rx="8" fill="#0f172a"/>
+    <rect x="518" y="156" width="182" height="110" rx="8" fill="rgba(120,53,15,0.3)" stroke="#fbbf24" stroke-width="1.5"/>
+    <rect x="526" y="164" width="44" height="15" rx="7.5" fill="rgba(120,53,15,0.6)"/><text x="548" y="175" class="badge-t" fill="#fbbf24" text-anchor="middle">本地</text>
+    <circle cx="688" cy="171" r="4" fill="#fbbf24"/>
+    <text x="526" y="196" class="cardtitle">行云卡片关联京ME群</text>
+    <text x="526" y="216" class="claim">▸ 小弟反问(联动 waiting_user)</text>
+    <rect x="526" y="224" width="166" height="34" rx="6" fill="rgba(30,41,59,0.7)"/>
+    <text x="534" y="237" class="note" fill="#fbbf24">❓ "需要 sprintId,关联哪个迭代?"</text>
+    <text x="534" y="251" class="note">→ Sir 答复后自动回 执行中</text>
+  </g>
+  <g>
+    <rect x="518" y="276" width="182" height="92" rx="8" fill="#0f172a"/>
+    <rect x="518" y="276" width="182" height="92" rx="8" fill="rgba(76,29,149,0.35)" stroke="#a78bfa" stroke-width="1.2"/>
+    <rect x="526" y="284" width="78" height="15" rx="7.5" fill="rgba(76,29,149,0.6)"/><text x="565" y="295" class="badge-t" fill="#a78bfa" text-anchor="middle">京ME·群</text>
+    <circle cx="688" cy="291" r="4" fill="#fb7185"/>
+    <text x="526" y="316" class="cardtitle">权限校验兼容旧版</text>
+    <text x="526" y="334" class="claim">▸ Codex 认领中 · 需 Sir 决策</text>
+    <text x="526" y="352" class="note">兼容窗口:Q1 还是立即?</text>
+  </g>
+
+  <!-- ── 列4 待联调 ── -->
+  <g>
+    <rect x="720" y="156" width="182" height="104" rx="8" fill="#0f172a"/>
+    <rect x="720" y="156" width="182" height="104" rx="8" fill="rgba(8,51,68,0.35)" stroke="#22d3ee" stroke-width="1.2"/>
+    <rect x="728" y="164" width="86" height="15" rx="7.5" fill="rgba(8,51,68,0.6)"/><text x="771" y="175" class="badge-t" fill="#22d3ee" text-anchor="middle">行云·6573888</text>
+    <circle cx="890" cy="171" r="4" fill="#fbbf24"/>
+    <text x="728" y="196" class="cardtitle">前端错误码对齐</text>
+    <text x="728" y="214" class="claim">▸ 最近执行 Jarvis·错误码</text>
+    <text x="728" y="230" class="cardmeta">分支 release/prd-export</text>
+    <text x="728" y="246" class="note">开发完成,等前后端联调</text>
+  </g>
+
+  <!-- ── 列5 待验证 ── -->
+  <g>
+    <rect x="922" y="156" width="182" height="104" rx="8" fill="#0f172a"/>
+    <rect x="922" y="156" width="182" height="104" rx="8" fill="rgba(76,29,149,0.35)" stroke="#a78bfa" stroke-width="1.2"/>
+    <rect x="930" y="164" width="86" height="15" rx="7.5" fill="rgba(76,29,149,0.6)"/><text x="973" y="175" class="badge-t" fill="#a78bfa" text-anchor="middle">行云·6570011</text>
+    <circle cx="1092" cy="171" r="4" fill="#fbbf24"/>
+    <text x="930" y="196" class="cardtitle">PRD 导出覆盖修复</text>
+    <text x="930" y="214" class="claim">▸ 最近执行 Jarvis·PRD修复</text>
+    <text x="930" y="230" class="cardmeta">联调完成,待测试/Sir 验收</text>
+    <text x="930" y="246" class="note">认领已结束,写入权保留</text>
+  </g>
+
+  <!-- ── 列6 待上线 ── -->
+  <g>
+    <rect x="1124" y="156" width="182" height="104" rx="8" fill="#0f172a"/>
+    <rect x="1124" y="156" width="182" height="104" rx="8" fill="rgba(6,78,59,0.35)" stroke="#34d399" stroke-width="1.2"/>
+    <rect x="1132" y="164" width="86" height="15" rx="7.5" fill="rgba(6,78,59,0.6)"/><text x="1175" y="175" class="badge-t" fill="#34d399" text-anchor="middle">行云·6575002</text>
+    <circle cx="1294" cy="171" r="4" fill="#fb7185"/>
+    <text x="1132" y="196" class="cardtitle">DDL 变更脚本</text>
+    <text x="1132" y="214" class="cardmeta">上线待办 3 条 · 1 条未完成</text>
+    <text x="1132" y="230" class="note">☐ 生产发布窗口执行</text>
+    <text x="1132" y="246" class="note">☐ 监控大盘配置(截止 11-25)</text>
+  </g>
+  <g>
+    <rect x="1124" y="270" width="182" height="80" rx="8" fill="#0f172a"/>
+    <rect x="1124" y="270" width="182" height="80" rx="8" fill="rgba(6,78,59,0.35)" stroke="#34d399" stroke-width="1.2"/>
+    <rect x="1132" y="278" width="44" height="15" rx="7.5" fill="rgba(6,78,59,0.6)"/><text x="1154" y="289" class="badge-t" fill="#34d399" text-anchor="middle">本地</text>
+    <text x="1132" y="310" class="cardtitle">灰度开关配置</text>
+    <text x="1132" y="328" class="cardmeta">上线待办 1 条</text>
+  </g>
+
+  <!-- ── 列7 已完成 ── -->
+  <g>
+    <rect x="1326" y="156" width="182" height="92" rx="8" fill="#0f172a"/>
+    <rect x="1326" y="156" width="182" height="92" rx="8" fill="rgba(30,41,59,0.5)" stroke="#64748b" stroke-width="1.2" stroke-dasharray="4,3"/>
+    <rect x="1334" y="164" width="78" height="15" rx="7.5" fill="rgba(30,41,59,0.8)"/><text x="1373" y="175" class="badge-t" fill="#94a3b8" text-anchor="middle">京ME·群</text>
+    <text x="1334" y="196" class="cardtitle" fill="#cbd5e1">京ME 来源徽章上线</text>
+    <text x="1334" y="214" class="cardmeta">已上线 11-18 · Sir 确认</text>
+    <text x="1334" y="232" class="note">done 只能由 Sir 标记</text>
+  </g>
+
+  <!-- ═══ 左下:纪律说明 ═══ -->
+  <!-- 记账≠派发 -->
+  <g>
+    <rect x="110" y="490" width="830" height="200" rx="10" fill="rgba(30,41,59,0.35)" stroke="#334155" stroke-dasharray="6,4"/>
+    <text x="130" y="516" font-size="11" font-weight="700" fill="#60a5fa">记账 ≠ 派发(核心纪律——口头任务不再丢失)</text>
+    <rect x="130" y="530" width="560" height="30" rx="10" fill="rgba(30,41,59,0.8)"/>
+    <text x="146" y="550" class="note" fill="#cbd5e1">Sir:「权限校验兼容这事,下周再弄,先记一下」</text>
+    <rect x="180" y="568" width="700" height="30" rx="10" fill="rgba(59,130,246,0.15)" stroke="rgba(59,130,246,0.4)"/>
+    <text x="196" y="588" class="note" fill="#60a5fa">Jarvis:已记账「权限校验兼容旧版」→ 看板"待启动"。要现在开始吗?</text>
+    <text x="130" y="622" class="note" fill="#fbbf24">接单门槛第四出路:意图确立但不急于现在干 → add_task 只入账,绝不自动派发</text>
+    <path d="M 130 640 L 130 662" stroke="#64748b" marker-end="url(#arrow)" fill="none"/>
+    <text x="142" y="658" class="note">Sir 点 ⚡ / 说"开始干" → ledger.dispatch → 建执行单 → dispatchToAgent(claim 自动挂上)</text>
+    <text x="130" y="682" class="note">同理:京ME 群里「帮我把X办了」· 行云卡事件 · 晨报自动派高优(可选) —— 全部走同一个派发入口</text>
+  </g>
+
+  <!-- 状态纪律 -->
+  <g>
+    <rect x="110" y="706" width="830" height="120" rx="10" fill="rgba(136,19,55,0.12)" stroke="#fb7185" stroke-dasharray="6,4"/>
+    <text x="130" y="732" font-size="11" font-weight="700" fill="#fb7185">状态纪律(做进代码,不在提示词里求)</text>
+    <text x="130" y="756" class="note" fill="#cbd5e1">· done / shelved 仅 Sir —— 模型工具调用直接拒绝(看板按钮对 Agent 侧置灰)</text>
+    <text x="130" y="776" class="note" fill="#cbd5e1">· Agent 收尾最高 待联调 / 待验证;上线确认永远留给 Sir</text>
+    <text x="130" y="796" class="note" fill="#cbd5e1">· 小弟反问/handback → waiting_user(看板"待我处理");Sir 答复 → 自动回执行中</text>
+    <text x="130" y="816" class="note" fill="#cbd5e1">· 搁置是把任务从流程拿走的出口,只能 Sir 决定,Agent 不得自行搁置</text>
+  </g>
+
+  <!-- 多agent共享 -->
+  <g>
+    <rect x="110" y="842" width="830" height="118" rx="10" fill="rgba(30,41,59,0.35)" stroke="#334155" stroke-dasharray="6,4"/>
+    <text x="130" y="868" font-size="11" font-weight="700" fill="#34d399">多 agent 共享账本(HUD 精髓保留)</text>
+    <text x="130" y="892" class="note" fill="#cbd5e1">· claim 一次执行一条:platform = jarvis / codex / claudecode;agent_name = 会话名(可识别)</text>
+    <text x="130" y="912" class="note" fill="#cbd5e1">· 卡片显示「当前执行」或「最近执行」;认领结束不收走写入权,重认领/解绑才作废</text>
+    <text x="130" y="932" class="note" fill="#cbd5e1">· 外部 CLI(Codex/Claude Code)经 jarvis-server.mjs MCP 认领同一账本;jarvis 小弟只是众多 agent 之一</text>
+    <text x="130" y="952" class="note" fill="#cbd5e1">· force 接管需要 Sir 明确授权</text>
+  </g>
+
+  <!-- ═══ 右下:任务详情抽屉 ═══ -->
+  <rect x="960" y="490" width="552" height="470" rx="12" fill="rgba(15,23,42,0.9)" stroke="#334155" stroke-width="1.5"/>
+  <text x="984" y="520" font-size="13" font-weight="700" fill="white">trd_plugin 死锁根治</text>
+  <rect x="1160" y="506" width="86" height="17" rx="8.5" fill="rgba(8,51,68,0.6)"/><text x="1203" y="518" class="badge-t" fill="#22d3ee" text-anchor="middle">行云·6582759</text>
+  <rect x="1418" y="504" width="72" height="22" rx="11" fill="rgba(59,130,246,0.3)" stroke="#60a5fa"/>
+  <text x="1454" y="519" font-size="9.5" fill="#60a5fa" text-anchor="middle" font-weight="600">执行中</text>
+  <text x="984" y="540" class="note">🔗 行云卡片链接 · PRD 已关联 · 优先级:高</text>
+
+  <!-- 状态流 -->
+  <g transform="translate(984,560)">
+    <text class="drawer-label">状态流转</text>
+    <g transform="translate(0,14)">
+      <line x1="10" y1="8" x2="510" y2="8" stroke="#334155"/>
+      <g text-anchor="middle" font-size="8.5">
+        <circle cx="10" cy="8" r="6" fill="#94a3b8"/><text x="10" y="30" fill="#94a3b8">待启动</text>
+        <circle cx="108" cy="8" r="7" fill="#60a5fa"/><circle cx="108" cy="8" r="11" fill="none" stroke="#60a5fa" stroke-dasharray="2,2"/><text x="108" y="30" fill="#60a5fa" font-weight="700">执行中</text>
+        <circle cx="206" cy="8" r="6" fill="none" stroke="#334155"/><text x="206" y="30" fill="#64748b">待联调</text>
+        <circle cx="304" cy="8" r="6" fill="none" stroke="#334155"/><text x="304" y="30" fill="#64748b">待验证</text>
+        <circle cx="402" cy="8" r="6" fill="none" stroke="#334155"/><text x="402" y="30" fill="#64748b">待上线</text>
+        <circle cx="500" cy="8" r="6" fill="none" stroke="#334155"/><text x="500" y="30" fill="#64748b">已完成</text>
+      </g>
+      <text x="255" y="48" class="note" text-anchor="middle">waiting_user(待我处理)可在任意阶段切入 · 返工可回执行中 · done 仅 Sir</text>
+    </g>
+  </g>
+
+  <!-- 当前执行 claim -->
+  <g>
+    <text x="984" y="650" class="drawer-label">当前执行(claim)</text>
+    <rect x="984" y="658" width="504" height="84" rx="8" fill="rgba(59,130,246,0.12)" stroke="rgba(59,130,246,0.5)"/>
+    <text x="1000" y="678" font-size="10.5" font-weight="600" fill="#60a5fa">Jarvis·死锁排查</text>
+    <rect x="1150" y="666" width="60" height="16" rx="8" fill="rgba(59,130,246,0.25)"/><text x="1180" y="678" class="note" fill="#60a5fa" text-anchor="middle">jarvis</text>
+    <text x="1000" y="698" class="note">workdir ~/workspace/jarvis_副本 · 分支 fix/deadlock-root</text>
+    <text x="1000" y="714" class="note">认领 11-20 14:32 · 轮次 12 · 输入 41k / 输出 8k tokens</text>
+    <text x="1000" y="732" class="note">跟进消息经收件箱 resume 续跑,不中断在跑 query</text>
+  </g>
+
+  <!-- 最近执行 -->
+  <g>
+    <text x="984" y="768" class="drawer-label">最近执行</text>
+    <rect x="984" y="776" width="504" height="30" rx="8" fill="rgba(30,41,59,0.6)"/>
+    <text x="1000" y="796" class="note" fill="#cbd5e1">Codex·死锁初查 · 11-19 10:22 → 已结束(认领结束后仍可补记,写入权保留)</text>
+  </g>
+
+  <!-- 产物 -->
+  <g>
+    <text x="984" y="832" class="drawer-label">产物</text>
+    <rect x="984" y="840" width="504" height="52" rx="8" fill="rgba(30,41,59,0.6)"/>
+    <text x="1000" y="860" class="note" fill="#cbd5e1">📄 死锁分析(JoySpace 在线文档)—— 小弟 joydoc_create 产出,自动登记</text>
+    <text x="1000" y="880" class="note" fill="#cbd5e1">🔗 修复分支 fix/deadlock-root · 复盘汇报(京ME 群同步)</text>
+  </g>
+
+  <!-- 上线待办 -->
+  <g>
+    <text x="984" y="918" class="drawer-label">上线待办(release todos · 幂等登记)</text>
+    <rect x="984" y="926" width="504" height="66" rx="8" fill="rgba(30,41,59,0.6)"/>
+    <text x="1000" y="946" class="note" fill="#34d399">☑ DDL 预发已执行(数据库 · 11-21 完成)</text>
+    <text x="1000" y="964" class="note" fill="#cbd5e1">☐ 生产发布窗口执行(部署 · 截止 11-25)</text>
+    <text x="1000" y="982" class="note" fill="#cbd5e1">☐ 监控大盘配置(监控告警 · 截止 11-25)</text>
+  </g>
+
+  <!-- 操作按钮 -->
+  <g>
+    <rect x="984" y="1006" width="118" height="30" rx="6" fill="rgba(59,130,246,0.3)" stroke="#60a5fa"/>
+    <text x="1043" y="1026" class="btn-t" fill="#60a5fa" text-anchor="middle">⚡ 重新派发</text>
+    <rect x="1114" y="1006" width="90" height="30" rx="6" fill="rgba(30,41,59,0.6)" stroke="#334155"/>
+    <text x="1159" y="1026" class="btn-t" fill="#94a3b8" text-anchor="middle">暂停</text>
+    <rect x="1216" y="1006" width="140" height="30" rx="6" fill="rgba(30,41,59,0.4)" stroke="#334155" stroke-dasharray="4,3"/>
+    <text x="1286" y="1026" class="btn-t" fill="#475569" text-anchor="middle">完成(done)</text>
+    <text x="1366" y="1026" class="note" fill="#fb7185">仅 Sir 可用</text>
+    <text x="984" y="1052" class="note">Jarvis 侧视角:done/shelved 按钮 always 置灰 —— 状态机纪律在工具层拒绝</text>
+  </g>
+
+  <!-- ═══ 底部图例 ═══ -->
+  <g transform="translate(110,1105)">
+    <rect x="0" y="-16" width="1402" height="30" rx="6" fill="rgba(30,41,59,0.5)"/>
+    <text x="14" y="4" class="note" fill="#22d3ee">■ 行云</text>
+    <text x="86" y="4" class="note" fill="#34d399">■ 本地临时任务</text>
+    <text x="186" y="4" class="note" fill="#a78bfa">■ 京ME</text>
+    <text x="272" y="4" class="note" fill="#fb7185">● 高</text>
+    <text x="322" y="4" class="note" fill="#fbbf24">● 中</text>
+    <text x="372" y="4" class="note" fill="#94a3b8">● 低</text>
+    <text x="428" y="4" class="note" fill="#fbbf24">▶ 派发(hover 出现)</text>
+    <text x="580" y="4" class="note" fill="#60a5fa">卡片 = 徽章(来源) + 标题 + 认领 + 分支/产物/待办</text>
+    <text x="880" y="4" class="note" fill="#64748b">泳道 = HUD 状态机原样 · 横向可滚动 · 支持搜索与来源筛选叠加</text>
+  </g>
+</svg>

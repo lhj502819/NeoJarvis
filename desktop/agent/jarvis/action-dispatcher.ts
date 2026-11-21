@@ -1,4 +1,5 @@
 import { createTask, updateTask, addSubTask, getTask, getTaskSummary, listTasks, updateSubTask, getActiveTasks, cleanupStaleTasks } from '../task/manager.js'
+import { ledgerWriteback } from './ledger.js'
 import { scheduleAllRunnable, handleSubTaskComplete, handleSubTaskFailed, checkTaskCompletion } from '../task/scheduler.js'
 import { listRecipes, getRecipe, incrementUsage } from '../team/registry.js'
 import { dispatchToAgent, interruptAgent, sendToAgent, takeWrittenFiles } from '../a2a/client.js'
@@ -255,6 +256,10 @@ export async function finalizeAndReport(userId: string, taskId: string): Promise
   // 只汇报已结算(completed/failed)且有内容的任务;仍在跑 / 已取消的不在这里报。
   if (finalTask.status !== 'completed' && finalTask.status !== 'failed') return
   if (!finalTask.result) return
+
+  // 任务账本回写(P2 派发闭环):结束认领 + 推进状态(完成→待联调,永不自动 done)。
+  // 内部吞错,绝不阻塞汇报主流程。
+  await ledgerWriteback(userId, taskId, finalTask.status)
 
   const failed = finalTask.status === 'failed'
   broadcast('progress', failed ? `任务未能完成,正在为您说明情况...` : `正在为您整理汇报...`, userId)
