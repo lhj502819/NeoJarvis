@@ -260,6 +260,30 @@ function getTimeoutMin(): number {
   return Number.isFinite(v) && v > 0 ? v : 30
 }
 
+/**
+ * 预置 Claude Code 目录信任:未信任的 cwd 会卡在交互式信任确认门,无人值守会话永远不开始
+ * (真实事故:首次派到 ~/.jarvis/workspaces/<uid> 的会话连 transcript 都没建)。
+ * 只在缺标记时原子写回 ~/.claude.json;读取失败不赌写(不碰用户全局配置)。
+ */
+async function ensureDirTrust(cwd: string): Promise<void> {
+  const claudeJson = join(homedir(), '.claude.json')
+  let config: Record<string, any>
+  try {
+    config = JSON.parse(await readFile(claudeJson, 'utf8'))
+  } catch {
+    console.log(`[cmux] ~/.claude.json 读取失败,跳过目录信任预置`)
+    return
+  }
+  const projects: Record<string, any> = config.projects ?? {}
+  const entry = projects[cwd]
+  if (entry?.hasTrustDialogAccepted) return
+  projects[cwd] = { ...(entry ?? { allowedTools: [] }), hasTrustDialogAccepted: true }
+  const tmp = `${claudeJson}.tmp`
+  await writeFile(tmp, JSON.stringify(config, null, 2), 'utf8')
+  await rename(tmp, claudeJson)
+  console.log(`[cmux] 已预置目录信任: ${cwd}`)
+}
+
 export async function dispatchToCmux(input: CmuxDispatchInput, opts?: { dangerousMode?: boolean; launcher?: (args: string[]) => Promise<void> }): Promise<CmuxDispatchResult> {
   const dangerous = opts?.dangerousMode ?? getDangerousMode()
   const instruction = buildJarvisInstruction(input)
@@ -276,6 +300,7 @@ export async function dispatchToCmux(input: CmuxDispatchInput, opts?: { dangerou
   const cliPath = locateCmux()
   if (!cliPath) throw new Error('未找到 cmux:请先安装 cmux(https://cmux.com),Claude Code 终端派发需要它')
   const access = await ensureSocketAccess(cliPath)
+  await ensureDirTrust(input.cwd)
   await runCmux(cliPath, ['new-workspace', '--name', input.sessionName, '--cwd', input.cwd, '--command', command, '--focus', 'true'], access.password)
   return { workspaceName: input.sessionName, instructionFile, dangerousMode: dangerous }
 }

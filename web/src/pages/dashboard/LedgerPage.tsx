@@ -305,8 +305,12 @@ function LedgerDetail({ task, busy, onClose, act }: {
 
       <div className="ledger-actions">
         <button className="ledger-btn primary" disabled={busy || task.status === 'done' || task.status === 'shelved'}
-          onClick={() => act(() => postJSON(`/api/ledger/${encodeURIComponent(task.id)}/dispatch`, {}), '已在对话流开始派发,Jarvis 会建执行单并认领挂接')}>
-          ⚡ {task.status === 'in_progress' || task.status === 'waiting_user' ? '重新派发' : '派发执行'}
+          onClick={() => act(() => postJSON(`/api/ledger/${encodeURIComponent(task.id)}/dispatch`, { executor: 'claude-code' }), '已直派 cmux Claude Code 终端(秒开),完成会经 MCP 自动回报')}>
+          🖥️ Claude Code 终端
+        </button>
+        <button className="ledger-btn" disabled={busy || task.status === 'done' || task.status === 'shelved'}
+          onClick={() => act(() => postJSON(`/api/ledger/${encodeURIComponent(task.id)}/dispatch`, {}), '已派给内置小弟(Jarvis 挑选执行者),有进展会在对话流汇报')}>
+          ⚡ 内置小弟
         </button>
         <button className="ledger-btn" disabled={busy || task.status === 'done'}
           onClick={() => act(() => patchJSON(`/api/ledger/${encodeURIComponent(task.id)}`, { status: 'done', }), '已标记完成(仅 Sir 可做)')}>

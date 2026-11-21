@@ -1,5 +1,5 @@
 import { createTask, updateTask, addSubTask, getTask, getTaskSummary, listTasks, updateSubTask, getActiveTasks, cleanupStaleTasks } from '../task/manager.js'
-import { ledgerWriteback } from './ledger.js'
+import { ledgerWriteback, claimLedgerTask, type LedgerTask } from './ledger.js'
 import { dispatchToCmux, registerExternalExecutor, resolveExternalSubtask, getPendingExternal } from '../runtime/cmux-executor.js'
 import { scheduleAllRunnable, handleSubTaskComplete, handleSubTaskFailed, checkTaskCompletion } from '../task/scheduler.js'
 import { listRecipes, getRecipe, incrementUsage } from '../team/registry.js'
@@ -494,6 +494,33 @@ export function noteExternalProgress(subtaskId: string, note: string): boolean {
   if (!hit) return false
   updateSubTask(hit.userId, hit.taskId, subtaskId, { progress: `Claude Code:${note}`.slice(0, 200) }).catch(() => {})
   return true
+}
+
+/**
+ * 账本任务直派(看板手动派发,选定了执行载体):不经 think,确定性建执行单并启动。
+ * claude-code → 秒开 cmux 终端;worker → 内置小弟直接跑(assignee 用通用标签,不经 Jarvis 挑选)。
+ * 账本认领挂接在此处完成(与 create_task 工具路径同款)。
+ */
+export async function dispatchLedgerTaskDirect(userId: string, ledgerTask: Pick<LedgerTask, 'id' | 'title' | 'description' | 'workdir'>, executor: 'worker' | 'claude-code' = 'claude-code'): Promise<{ taskId: string }> {
+  const title = ledgerTask.title
+  const description = ledgerTask.description?.trim() || ledgerTask.title
+  const task = await createTask(userId, title, description)
+  await updateTask(userId, task.id, { status: 'planning' })
+  await claimLedgerTask(userId, ledgerTask.id, {
+    platform: executor === 'claude-code' ? 'claudecode' : 'jarvis',
+    agentName: executor === 'claude-code' ? `ClaudeCode·${title.slice(0, 30)}` : `Jarvis·${title.slice(0, 30)}`,
+    workdir: ledgerTask.workdir,
+    jarvisTaskId: task.id,
+  }).catch(err => console.log(`[ledger] 直派挂接失败(不阻塞): ${err instanceof Error ? err.message : String(err)}`))
+  executeTaskInBackground(userId, task.id, [{
+    name: title,
+    description,
+    assignee: executor === 'claude-code' ? 'Claude Code' : '通用执行',
+    domain: executor === 'claude-code' ? 'claude-code' : '通用',
+    cwd: ledgerTask.workdir,
+    executor,
+  }])
+  return { taskId: task.id }
 }
 
 export function executeTaskInBackground(userId: string, taskId: string, subtasks: Array<{ name: string; description: string; assignee?: string; resumeSubtaskId?: string; domain?: string; cwd?: string; skills?: string[]; dependsOn?: string[]; executor?: string }>) {
