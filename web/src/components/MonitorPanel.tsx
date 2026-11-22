@@ -125,15 +125,18 @@ export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, sub
     const timers: number[] = []
     for (const [id, item] of items) {
       if (item.status === 'running') continue
-      if (fading.has(id)) continue
-      const fadeAt = (item.doneAtMs || Date.now()) + FADE_MS - 600
       const removeAt = (item.doneAtMs || Date.now()) + FADE_MS
       const now = Date.now()
-      timers.push(window.setTimeout(() => setFading(s => new Set(s).add(id)), Math.max(0, fadeAt - now)))
+      // 移除定时器必须每次重排(此前 fading 分支跳过导致已淡出条目永远不删,size 不归零,
+      // 自动收起永不触发);淡出样式定时器只排一次
       timers.push(window.setTimeout(() => {
         setItems(prev => { const n = new Map(prev); n.delete(id); return n })
         setFading(prev => { const n = new Set(prev); n.delete(id); return n })
       }, Math.max(0, removeAt - now)))
+      if (!fading.has(id)) {
+        const fadeAt = removeAt - 600
+        timers.push(window.setTimeout(() => setFading(s => new Set(s).add(id)), Math.max(0, fadeAt - now)))
+      }
     }
     return () => { for (const t of timers) clearTimeout(t) }
   }, [items, fading])
@@ -150,6 +153,15 @@ export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, sub
     return b.startedAtMs - a.startedAtMs
   })
   const runningCount = list.filter(x => x.status === 'running').length
+
+  // 自动收起(任务结束/取消):最后一个条目淡出移除后(非空 → 空)触发 onClose。
+  // 手动打开时的空面板(size 0→0)不会触发,保持打开直到用户自己收起。
+  const sizeRef = useRef(items.size)
+  useEffect(() => {
+    const prev = sizeRef.current
+    sizeRef.current = items.size
+    if (prev > 0 && items.size === 0) onClose?.()
+  }, [items, onClose])
 
   // 空态也渲染(抽屉模式:用户点了开关就要看到面板,显示「暂无执行中任务」)
 
