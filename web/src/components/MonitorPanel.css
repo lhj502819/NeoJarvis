@@ -89,3 +89,23 @@
   border-radius: var(--radius-sm); flex-shrink: 0;
   animation: msg-fade-in 0.4s ease-out;
 }
+
+/* 面板头关闭钮(任意页面都能收起抽屉) */
+.monitor-close {
+  margin-left: auto; width: 26px; height: 26px;
+  display: flex; align-items: center; justify-content: center;
+  border: none; background: transparent; color: var(--text-muted);
+  border-radius: var(--radius-xs); cursor: pointer;
+}
+.monitor-close:hover { background: var(--bg-hover); color: var(--text); }
+
+/* 关闭后的悬浮唤起钮:除"运行"页外,所有页面右上角可见 */
+.monitor-fab {
+  position: fixed; top: 14px; right: 16px; z-index: 40;
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: var(--radius-full);
+  border: 1px solid var(--border); background: var(--panel-bg);
+  color: var(--text-secondary); font-size: 12px; font-family: var(--font-mono);
+  cursor: pointer; box-shadow: var(--shadow-sm);
+}
+.monitor-fab:hover { border-color: var(--border-focus); color: var(--accent); }

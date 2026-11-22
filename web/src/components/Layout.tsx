@@ -12,18 +12,18 @@ import { SkillsPage } from '../pages/dashboard/SkillsPage'
 import { McpPage } from '../pages/dashboard/McpPage'
 import { ConfigPage } from '../pages/dashboard/ConfigPage'
 import { RunningPage } from '../pages/dashboard/RunningPage'
+import { LedgerPage } from '../pages/dashboard/LedgerPage'
 import { CredentialsModal } from './CredentialsModal'
 import '../pages/dashboard/dashboard.css'
 import './Layout.css'
 
-type View = 'chat' | 'tasks' | 'team' | 'artifacts' | 'skills' | 'mcp' | 'config' | 'running' | 'schedule'
+type View = 'chat' | 'tasks' | 'team' | 'artifacts' | 'skills' | 'mcp' | 'config' | 'running' | 'schedule' | 'ledger'
 
 /* ── Codex 式 16px 线性图标(stroke 跟随 currentColor)── */
 const Icon = {
-  newTask: () => (
+  chat: () => (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6" />
-      <path d="M18 1.5l3.5 3.5L12 14.5H8.5V11z" />
+      <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.5 9.5 0 0 1-4.2-1L3 20.5l1.6-4.6A8.2 8.2 0 0 1 3.5 11.5a8.4 8.4 0 0 1 9-8.4 8.4 8.4 0 0 1 8.5 8.4z" />
     </svg>
   ),
   search: () => (
@@ -69,15 +69,16 @@ const Icon = {
   ),
 }
 
-/* 顶部动作区(Codex:新任务/搜索/插件/定时任务) */
-const PRIMARY_ACTIONS: Array<{ view: View; label: string; icon: ReactNode; newTask?: boolean; noActive?: boolean }> = [
-  { view: 'chat', label: '新任务', icon: <Icon.newTask />, newTask: true },
+/* 顶部动作区:只有一个对话流(历史对话 + 执行记录都在里面),没有"新任务"概念 */
+const PRIMARY_ACTIONS: Array<{ view: View; label: string; icon: ReactNode; noActive?: boolean }> = [
+  { view: 'chat', label: '对话', icon: <Icon.chat /> },
   { view: 'tasks', label: '搜索', icon: <Icon.search />, noActive: true },
   { view: 'mcp', label: '插件', icon: <Icon.plugin /> },
   { view: 'schedule', label: '定时任务', icon: <Icon.clock /> },
 ]
 /* 工作台分区(原六个视图的去重收纳) */
 const WORKBENCH_ITEMS: Array<{ view: View; label: string; icon: ReactNode }> = [
+  { view: 'ledger', label: '任务账本', icon: <Icon.folder /> },
   { view: 'team', label: '团队', icon: <Icon.folder /> },
   { view: 'artifacts', label: '制品库', icon: <Icon.folder /> },
   { view: 'skills', label: '技能', icon: <Icon.folder /> },
@@ -91,8 +92,6 @@ export default function Layout() {
   const [collapsed, setCollapsed] = useState(false)
   // 主题:浅(默认,Codex 风)↔ 深。data-theme 挂 <html>,localStorage 记忆。
   const [theme, setTheme] = useState(() => document.documentElement.getAttribute('data-theme') || 'light')
-  // 「新任务」信号:触发 chat 清空(计数器,连点也生效)
-  const [newTaskSignal, setNewTaskSignal] = useState(0)
   // 头像弹出菜单 + 设置弹窗
   const [menuOpen, setMenuOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -116,11 +115,6 @@ export default function Layout() {
     localStorage.setItem('jarvis-theme', next)
   }
 
-  const handleNewTask = () => {
-    setView('chat')
-    setNewTaskSignal(s => s + 1)
-  }
-
   useEffect(() => { checkAuth().then(u => setUser(u)) }, [])
 
   if (user === undefined) {
@@ -130,13 +124,13 @@ export default function Layout() {
     return <LoginPage onLogin={() => checkAuth().then(u => setUser(u))} />
   }
 
-  const navItem = (item: { view: View; label: string; icon: ReactNode; newTask?: boolean; noActive?: boolean }) => {
-    const active = !item.noActive && !item.newTask && view === item.view
+  const navItem = (item: { view: View; label: string; icon: ReactNode; noActive?: boolean }) => {
+    const active = !item.noActive && view === item.view
     return (
       <button
         key={item.label}
         className={`sidebar-nav-item${active ? ' active' : ''}`}
-        onClick={() => (item.newTask ? handleNewTask() : setView(item.view))}
+        onClick={() => setView(item.view)}
         title={collapsed ? item.label : undefined}
       >
         <span className="sidebar-nav-icon">{item.icon}</span>
@@ -195,13 +189,13 @@ export default function Layout() {
           )}
         </div>
       </aside>
-      <MainArea view={view} user={user} newTaskSignal={newTaskSignal} />
+      <MainArea view={view} user={user} />
       <CredentialsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   )
 }
 
-function MainArea({ view, user, newTaskSignal }: { view: View; user: AuthUser; newTaskSignal: number }) {
+function MainArea({ view, user }: { view: View; user: AuthUser }) {
   const { messages, isLoading, send, applyLiveEvent, clear } = useChat()
   const { events } = useSSE('/events')
   const lastSeqRef = useRef(0)
@@ -210,11 +204,6 @@ function MainArea({ view, user, newTaskSignal }: { view: View; user: AuthUser; n
   // 执行监控抽屉(Codex 式抽屉;有小弟跑起来自动唤起,手动关闭后同任务不反复弹)
   const [monitorOpen, setMonitorOpen] = useState(false)
   const knownRunningRef = useRef<Set<string>>(new Set())
-
-  useEffect(() => {
-    if (newTaskSignal > 0) clear()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [newTaskSignal])
 
   useEffect(() => {
     for (const evt of events) {
@@ -268,6 +257,7 @@ function MainArea({ view, user, newTaskSignal }: { view: View; user: AuthUser; n
           />
         )}
         {view === 'tasks' && <div className="main-page-wrap"><TasksPage /></div>}
+        {view === 'ledger' && <div className="main-page-wrap ledger-wrap"><LedgerPage /></div>}
         {view === 'team' && <div className="main-page-wrap"><TeamPage /></div>}
         {view === 'artifacts' && <div className="main-page-wrap"><ArtifactsPage /></div>}
         {view === 'skills' && <div className="main-page-wrap"><SkillsPage /></div>}
@@ -276,7 +266,19 @@ function MainArea({ view, user, newTaskSignal }: { view: View; user: AuthUser; n
         {view === 'schedule' && <div className="main-page-wrap"><ConfigPage initialSection="schedule" /></div>}
         {view === 'running' && <div className="main-page-wrap"><RunningPage /></div>}
       </div>
-      {view !== 'tasks' && monitorOpen && <MonitorPanel onOpen={(taskId, subtaskId) => setModal({ taskId, subtaskId })} />}
+      {view !== 'tasks' && monitorOpen && <MonitorPanel onClose={() => setMonitorOpen(false)} onOpen={(taskId, subtaskId) => setModal({ taskId, subtaskId })} />}
+      {/* 关闭后任意页面可再唤起(对话页顶栏也有开关,其余页面靠这个悬浮钮) */}
+      {view !== 'tasks' && view !== 'chat' && !monitorOpen && (
+        <button
+          className="monitor-fab"
+          onClick={() => setMonitorOpen(true)}
+          title="展开执行中面板"
+          type="button"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><line x1="15" y1="4" x2="15" y2="20" /></svg>
+          <span>执行中</span>
+        </button>
+      )}
       {modal && <ExecutionModal taskId={modal.taskId} subtaskId={modal.subtaskId} onClose={() => setModal(null)} />}
     </div>
   )

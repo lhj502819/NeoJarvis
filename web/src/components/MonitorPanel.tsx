@@ -40,7 +40,7 @@ function fmtElapsed(ms: number): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }
 
-export function MonitorPanel({ onOpen }: { onOpen: (taskId: string, subtaskId: string) => void }) {
+export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, subtaskId: string) => void; onClose?: () => void }) {
   const [items, setItems] = useState<Map<string, MonitorItem>>(new Map())
   const [fading, setFading] = useState<Set<string>>(new Set())
   const [_tick, setTick] = useState(0)
@@ -158,6 +158,11 @@ export function MonitorPanel({ onOpen }: { onOpen: (taskId: string, subtaskId: s
       <div className="monitor-head">
         <span className="monitor-title">执行中</span>
         {runningCount > 0 && <span className="monitor-badge">{runningCount}</span>}
+        {onClose && (
+          <button className="monitor-close" onClick={onClose} title="收起(任意页面可开合)" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M18 6 6 18M6 6l12 12" /></svg>
+          </button>
+        )}
       </div>
       <div className="monitor-list">
         {list.length === 0 && <div className="mon-empty">暂无执行中任务</div>}
