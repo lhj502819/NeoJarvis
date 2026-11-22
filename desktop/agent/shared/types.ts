@@ -34,6 +34,7 @@ export interface Task {
 export interface SubTask {
   id: string
   taskId: string
+  userId?: string
   name: string
   description: string
   assignee: string

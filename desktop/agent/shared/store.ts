@@ -215,7 +215,7 @@ function mapUser(r: Row, redacted = false): Row {
 }
 function mapSubTask(r: Row): Row {
   const o: Row = {
-    id: r.id, taskId: r.task_id, name: r.name, description: r.description, assignee: r.assignee,
+    id: r.id, taskId: r.task_id, userId: r.user_id, name: r.name, description: r.description, assignee: r.assignee,
     status: r.status, turnCount: r.turn_count ?? 0, retryCount: r.retry_count ?? 0,
     tokensInput: r.tokens_input ?? 0, tokensOutput: r.tokens_output ?? 0,
     createdAt: r.created_at, updatedAt: r.updated_at,
@@ -751,7 +751,7 @@ function hTaskUpdate(userId: string, taskId: string, body: Row): Row {
   }
   next.updated_at = nowIso()
   getDb().prepare('UPDATE jarvis_tasks SET status=?, plan=?, result=?, error=?, updated_at=? WHERE id=?')
-    .run(next.status, next.plan, next.result, next.error, next.updated_at, taskId)
+    .run(next.status ?? null, next.plan ?? null, next.result ?? null, next.error ?? null, next.updated_at, taskId)
   return mapTask(next, true)
 }
 function hSubtaskCreate(userId: string, taskId: string, body: Row): Row {
@@ -785,7 +785,7 @@ function hSubtaskUpdate(userId: string, subtaskId: string, body: Row): Row {
   }
   next.updated_at = nowIso()
   getDb().prepare('UPDATE jarvis_subtasks SET status=?, progress=?, result=?, error=?, blocked_reason=?, updated_at=? WHERE id=?')
-    .run(next.status, next.progress, next.result, next.error, next.blocked_reason, next.updated_at, subtaskId)
+    .run(next.status ?? null, next.progress ?? null, next.result ?? null, next.error ?? null, next.blocked_reason ?? null, next.updated_at, subtaskId)
   getDb().prepare('UPDATE jarvis_tasks SET updated_at = ? WHERE id = ?').run(nowIso(), row.task_id as string)
   return mapSubTask(getDb().prepare('SELECT * FROM jarvis_subtasks WHERE id = ?').get(subtaskId) as Row)
 }
@@ -1218,7 +1218,7 @@ export function dispatch(userId: string, method: string, rawPath: string, body?:
     if (seg.length === 3 && seg[2] === 'cleanup-stale' && method === 'POST') {
       const db = getDb()
       db.prepare("UPDATE jarvis_tasks SET status = 'cancelled', error = '进程重启，任务自动取消', updated_at = ? WHERE user_id = ? AND status IN ('executing','planning')").run(nowIso(), userId)
-      db.prepare("UPDATE jarvis_subtasks SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status IN ('running','pending')").run(nowIso(), userId)
+      db.prepare("UPDATE jarvis_subtasks SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status IN ('running','pending') AND (executor IS NULL OR executor != 'claude-code')").run(nowIso(), userId)
       return ok({ ok: true })
     }
   }
@@ -1232,6 +1232,12 @@ export function dispatch(userId: string, method: string, rawPath: string, body?:
   }
   if (seg[0] === 'api' && seg[1] === 'subtask' && seg.length >= 3) {
     const subtaskId = seg[2]
+    if (seg.length === 3 && method === 'GET') {
+      // 按 id 直查(执行回报兜底;桥接为进程内可信调用,不按 user 隔离)
+      const row = getDb().prepare('SELECT * FROM jarvis_subtasks WHERE id = ?').get(subtaskId) as Row | undefined
+      present(row, '子任务不存在')
+      return ok(mapSubTask(row))
+    }
     if (seg.length === 3 && method === 'PATCH') return ok(hSubtaskUpdate(userId, subtaskId, b))
     if (seg.length === 4 && seg[3] === 'started' && method === 'PATCH') {
       getDb().prepare('UPDATE jarvis_subtasks SET started_at = ? WHERE id = ?').run(String(b.startedAt ?? ''), subtaskId)

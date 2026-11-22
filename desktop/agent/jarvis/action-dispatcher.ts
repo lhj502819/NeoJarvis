@@ -10,6 +10,7 @@ import { bus } from '../a2a/bus.js'
 import { broadcast } from './sse.js'
 import { buildSubtaskEvent } from './subtask-event.js'
 import { sanitizeCwd } from './cwd-guard.js'
+import { serverGet } from '../shared/server-client.js'
 import { getUserWorkspace } from '../shared/user-workspace.js'
 import { consumeArtifact } from './tools.js'
 import { onMessageHandled, onTaskCompleted } from './state.js'
@@ -494,6 +495,32 @@ export function noteExternalProgress(subtaskId: string, note: string): boolean {
   if (!hit) return false
   updateSubTask(hit.userId, hit.taskId, subtaskId, { progress: `Claude Code:${note}`.slice(0, 200) }).catch(() => {})
   return true
+}
+
+/**
+ * 迟到回报兜底(服务重启后内存登记已清):若子任务仍是 running 的 claude-code 执行单,
+ * 直接落库结算并走任务收尾链路(checkTaskCompletion → finalizeAndReport → 账本回写)。
+ * 返回 false = 子任务不存在/不在 running/不是 claude-code 执行单。
+ */
+export async function settleExternalSubtask(subtaskId: string, status: 'completed' | 'failed', result: string): Promise<boolean> {
+  try {
+    const st = await serverGet<{ id: string; taskId: string; userId: string; status: string; executor?: string }>('local', `/api/subtask/${encodeURIComponent(subtaskId)}`)
+    if (!st || st.status !== 'running' || st.executor !== 'claude-code') return false
+    if (status === 'completed') {
+      await updateSubTask(st.userId, st.taskId, subtaskId, { status: 'completed', result: `(Claude Code 终端执行)\n${result}` })
+    } else {
+      await updateSubTask(st.userId, st.taskId, subtaskId, { status: 'failed', error: result })
+    }
+    broadcast('progress', status === 'completed'
+      ? `🖥️ Claude Code 终端迟到的回报已结算:${result.slice(0, 80)}`
+      : `🖥️ Claude Code 终端汇报失败:${result.slice(0, 80)}`, st.userId)
+    const settled = await checkTaskCompletion(st.userId, st.taskId).catch(() => false)
+    if (settled) await finalizeAndReport(st.userId, st.taskId).catch(() => {})
+    return true
+  } catch (err) {
+    console.log(`[cmux] 迟到回报结算失败(不阻塞): ${err instanceof Error ? err.message : String(err)}`)
+    return false
+  }
 }
 
 /**
