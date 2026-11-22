@@ -1,6 +1,7 @@
 import { listUsers } from '../../auth/users.js'
 import { getSettings } from '../../jarvis/persona.js'
 import { getScheduleTask, listScheduleTasks, markTaskLastRun, nextFireTime } from '../../jarvis/schedule.js'
+import { renderXingyunPlaceholder } from './xingyun-sync.js'
 import type { EventSourceDef, JarvisEvent } from '../types.js'
 
 /**
@@ -126,12 +127,18 @@ async function fireTask(userId: string, taskId: string): Promise<void> {
       void scheduleAll()
       return
     }
+    // 占位符在代码层渲染(如 {{xingyun:iteration}} = 行云迭代同步):数据获取不依赖 agent,
+    // agent 只消费同步结果做播报与决策
+    let cmd = task.cmd
+    if (cmd.includes('{{xingyun:iteration}}')) {
+      cmd = cmd.split('{{xingyun:iteration}}').join(await renderXingyunPlaceholder(userId))
+    }
     emitRef({
       id: `cron-task-${taskId}-${Date.now()}`,
       source: 'cron',
       type: 'scheduled_task',
       userId,
-      payload: { taskId: task.id, name: task.name, cmd: task.cmd, time: task.time, freq: task.freq, days: task.days },
+      payload: { taskId: task.id, name: task.name, cmd, time: task.time, freq: task.freq, days: task.days },
       receivedAt: Date.now(),
     })
     await markTaskLastRun(userId, taskId, true).catch(() => {})

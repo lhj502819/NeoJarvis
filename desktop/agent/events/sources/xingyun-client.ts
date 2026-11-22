@@ -153,4 +153,50 @@ export class XingyunClient {
       descLink: String(detail?.descLink ?? '').trim(),
     }
   }
+
+  /** 当前登录人 ERP(GET /user/info)——迭代同步的归属过滤用 */
+  async getCurrentUserErp(): Promise<string> {
+    const info = await this.request<any>('GET', '/user/info')
+    return String(info?.erp ?? info?.username ?? '').trim()
+  }
+
+  /** 卡片状态码(详情接口;对账时判断行云卡是否已关闭,7=关闭) */
+  async cardStatusCode(cardId: string): Promise<number | null> {
+    const detail = await this.request<any>('GET', `/bizSpaceCard/cardDetail?id=${encodeURIComponent(cardId)}`)
+    const code = Number(detail?.cardStatus?.code)
+    return Number.isFinite(code) ? code : null
+  }
+
+  /**
+   * 迭代同步(代码层拉取,机制对齐 task-hud sync_current_iteration):
+   * 当前迭代里「我创建 ∨ 我处理/协作 ∨ 我负责」且未完成的卡片。
+   * 每日巡检/账本对账的数据源 —— agent 只消费结果,不自己摸行云接口。
+   */
+  async fetchCurrentIterationTasks(sprintId: string, spaceId = DEFAULT_SPACE_ID): Promise<Array<{
+    cardId: string
+    title: string
+    cardUrl: string
+    statusDesc: string
+    description: string
+    descLink: string
+    mine: 'created' | 'processed'
+  }>> {
+    const erp = await this.getCurrentUserErp()
+    const cards = await this.listSprintCards(sprintId, spaceId)
+    const mine = cards.filter(c => c.status.code !== 7 && (c.creatorErp === erp || c.people.includes(erp)))
+    const out: Array<{ cardId: string; title: string; cardUrl: string; statusDesc: string; description: string; descLink: string; mine: 'created' | 'processed' }> = []
+    for (const c of mine) {
+      const detail = await this.cardDetail(c.id).catch(() => ({ desc: c.description, descLink: '' }))
+      out.push({
+        cardId: c.id,
+        title: c.title || c.cardCode,
+        cardUrl: c.url,
+        statusDesc: c.status.desc,
+        description: detail.desc || c.description,
+        descLink: detail.descLink,
+        mine: c.creatorErp === erp ? 'created' : 'processed',
+      })
+    }
+    return out
+  }
 }
