@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { fetchJSON, putJSON, deleteJSON, postJSON } from '../../api/client'
+import { SkillsPage } from './SkillsPage'
+import { McpPage } from './McpPage'
 
 /**
  * 配置页 —— persona 配置层 + Agent Profile（研发分身）。
@@ -8,15 +10,17 @@ import { fetchJSON, putJSON, deleteJSON, postJSON } from '../../api/client'
  * 所有修改写入数据库(persona-config 文档);读取走内存缓存,保存即热生效。
  */
 
-type SectionId = 'prompt' | 'skills' | 'skill-editor' | 'agent' | 'settings' | 'sources' | 'schedule'
+type SectionId = 'prompt' | 'skills' | 'skills-all' | 'skill-editor' | 'agent' | 'settings' | 'sources' | 'schedule' | 'mcp'
 type AgentBlock = 'modules' | 'role' | 'boundaries' | 'redlines' | 'workflow' | 'taboos'
 
 const SECTIONS: Array<{ id: SectionId; label: string; hint: string }> = [
   { id: 'agent', label: '研发分身', hint: '业务分工与执行边界' },
   { id: 'prompt', label: '系统提示词', hint: '人设与岗位纪律' },
   { id: 'skills', label: '内置 Skills', hint: '默认加载的决策规则' },
+  { id: 'skills-all', label: '全部技能', hint: '技能库与启停' },
   { id: 'settings', label: '系统参数', hint: 'Watchdog / 免打扰 / 晨报' },
   { id: 'sources', label: '事件源', hint: '启停与准入模式' },
+  { id: 'mcp', label: 'MCP 插件', hint: '外部工具服务器' },
   { id: 'schedule', label: '定时任务', hint: '按时间自动执行' },
 ]
 
@@ -48,8 +52,28 @@ interface Settings {
   quietHours: { startHour: number; endHour: number }
   proactive: { hourlyCap: number }
   morningReport: { at: string; enabled?: boolean }
+  joydocAuto?: { enabled: boolean; threshold: number }
   events: { jdsmeGroups: string[] }
   runtime?: 'pi' | 'claude'
+}
+
+/**
+ * 后端 `user` 只含被覆盖的字段(可能是 `{ runtime }` 这种局部对象),
+ * `effective` 才是合并后的完整配置。展示必须基于 effective 再叠 user,
+ * 否则点「系统参数」读 watchdog/events 会直接崩。
+ */
+function mergeSettings(effective: Settings, user: Partial<Settings> | null): Settings {
+  if (!user) return effective
+  return {
+    ...effective,
+    ...user,
+    watchdog: { ...effective.watchdog, ...(user.watchdog ?? {}) },
+    quietHours: { ...effective.quietHours, ...(user.quietHours ?? {}) },
+    proactive: { ...effective.proactive, ...(user.proactive ?? {}) },
+    morningReport: { ...effective.morningReport, ...(user.morningReport ?? {}) },
+    joydocAuto: { ...(effective.joydocAuto ?? { enabled: true, threshold: 600 }), ...(user.joydocAuto ?? {}) },
+    events: { ...effective.events, ...(user.events ?? {}) },
+  }
 }
 
 interface SourceFieldSpec {
@@ -172,8 +196,8 @@ export function ConfigPage({ initialSection }: { initialSection?: SectionId } = 
   useEffect(() => {
     fetchJSON<{ state: PersonaState }>('/api/config/persona').then(r => setState(r.state)).catch(() => {})
     fetchJSON<Editor>('/api/config/system-prompt').then(r => setPromptEd(r)).catch(() => {})
-    fetchJSON<{ user: Settings | null; effective: Settings }>('/api/config/settings').then(r => {
-      setSettings(r.user ?? r.effective)
+    fetchJSON<{ user: Partial<Settings> | null; effective: Settings }>('/api/config/settings').then(r => {
+      setSettings(mergeSettings(r.effective, r.user))
       setSettingsOverridden(!!r.user)
     }).catch(() => {})
     fetchJSON<SkillView[]>('/api/skills').then(setSkills).catch(() => {})
@@ -240,14 +264,14 @@ export function ConfigPage({ initialSection }: { initialSection?: SectionId } = 
   /* ── 系统参数 ── */
   const saveSettings = async () => {
     if (!settings) return
-    const r = await putJSON<{ user: Settings | null; effective: Settings }>('/api/config/settings', settings as unknown as Record<string, unknown>)
-    setSettings(r.user ?? r.effective)
+    const r = await putJSON<{ user: Partial<Settings> | null; effective: Settings }>('/api/config/settings', settings as unknown as Record<string, unknown>)
+    setSettings(mergeSettings(r.effective, r.user))
     setSettingsOverridden(!!r.user)
     flash('系统参数已保存,立即生效')
   }
   const resetSettings = async () => {
     await deleteJSON('/api/config/settings')
-    const r = await fetchJSON<{ user: Settings | null; effective: Settings }>('/api/config/settings')
+    const r = await fetchJSON<{ user: Partial<Settings> | null; effective: Settings }>('/api/config/settings')
     setSettings(r.effective)
     setSettingsOverridden(false)
     flash('已恢复内置默认参数')
@@ -350,6 +374,10 @@ export function ConfigPage({ initialSection }: { initialSection?: SectionId } = 
             />
           )}
 
+          {section === 'skills-all' && (
+            <div className="cfg-embed"><SkillsPage /></div>
+          )}
+
           {section === 'skill-editor' && skillEd && (
             <div>
               <SectionHead
@@ -409,6 +437,9 @@ export function ConfigPage({ initialSection }: { initialSection?: SectionId } = 
                 }).catch(() => {})
               }}
             />
+          )}
+          {section === 'mcp' && (
+            <div className="cfg-embed"><McpPage /></div>
           )}
           {section === 'schedule' && schedules && (
             <ScheduleSection
@@ -567,7 +598,7 @@ function SkillsSection({
         </div>
         {hiddenCount > 0 && (
           <div className="cfg-hint" style={{ marginTop: 12 }}>
-            其他 {hiddenCount} 个 skill 在左侧「技能」页管理。
+            其他 {hiddenCount} 个 skill 在「全部技能」里管理。
           </div>
         )}
       </div>
@@ -785,6 +816,21 @@ function SettingsSection({
           <Field label="免打扰结束（时）"><input className="j-input" name="quiet-endHour" value={settings.quietHours.endHour} onChange={e => setNum('quietHours', 'endHour', e.target.value, 8)} /></Field>
           <Field label="每小时上限"><input className="j-input" name="proactive-hourlyCap" value={settings.proactive.hourlyCap} onChange={e => setNum('proactive', 'hourlyCap', e.target.value, 3)} /></Field>
           <Field label="晨报时间"><input className="j-input" name="morning-report-at" value={settings.morningReport.at} placeholder="09:00，留空停用" onChange={e => setSettings({ ...settings, morningReport: { ...settings.morningReport, at: e.target.value } })} /></Field>
+          <Field label="长回复自动传 JoySpace">
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--text)' }}>
+              <input
+                type="checkbox"
+                name="joydoc-auto-enabled"
+                checked={settings.joydocAuto?.enabled !== false}
+                onChange={e => setSettings({
+                  ...settings,
+                  joydocAuto: { enabled: e.target.checked, threshold: settings.joydocAuto?.threshold ?? 600 },
+                })}
+              />
+              <span>京ME 回复超过阈值时自动建文档，群里只发标题 + 链接 + 摘要</span>
+            </label>
+          </Field>
+          <Field label="触发字数阈值"><input className="j-input cfg-num" type="number" name="joydoc-auto-threshold" value={settings.joydocAuto?.threshold ?? 600} onChange={e => setSettings({ ...settings, joydocAuto: { enabled: settings.joydocAuto?.enabled !== false, threshold: Number(e.target.value) || 600 } })} /></Field>
         </div>
 
         <div className="cfg-section">Agent 运行时 <span className="cfg-hint">pi = 进程内(默认);claude = Claude Agent SDK(能力强,spawn CLI 稍重)</span></div>

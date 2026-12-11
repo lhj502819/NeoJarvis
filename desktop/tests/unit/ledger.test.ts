@@ -23,6 +23,7 @@ const {
   addLedgerTask, updateLedgerTask, claimLedgerTask, endLedgerClaim, activeClaim,
   addLedgerTodo, completeLedgerTodo, listReleaseTodos, addLedgerNote, addLedgerArtifact,
   listLedgerTasks, getLedgerTask, formatLedgerSummary, ledgerBoardCounts, LedgerForbidden,
+  findLedgerByJarvisTask, bindClaimTerminal, patchClaimById, bindLedgerTicket, findLedgerByTicketKey,
 } = await import('../../agent/jarvis/ledger.js')
 
 const USER = 'u-ledger'
@@ -177,5 +178,76 @@ describe('上下文卡与看板聚合', () => {
     expect(counts.todo).toBe(1)
     expect(counts.in_progress).toBe(1)
     expect(counts.done).toBe(0)
+  })
+})
+
+describe('findLedgerByJarvisTask(双向链接)', () => {
+  it('按认领里的 jarvisTaskId 反查账本条目', async () => {
+    const t = await addLedgerTask(USER, { title: '子PRD SPM 埋点', description: 'x' })
+    await claimLedgerTask(USER, t.id, { platform: 'claudecode', agentName: 'CC', jarvisTaskId: 'task-123' })
+    const hit = await findLedgerByJarvisTask(USER, 'task-123')
+    expect(hit?.id).toBe(t.id)
+    expect(hit?.title).toBe('子PRD SPM 埋点')
+  })
+
+  it('没有对应认领 → null', async () => {
+    await addLedgerTask(USER, { title: '无关条目' })
+    expect(await findLedgerByJarvisTask(USER, 'task-999')).toBeNull()
+  })
+})
+
+describe('执行现场绑定(认领时回填目录/分支/终端)', () => {
+  it('按 jarvisTaskId 补 workdir/branch/会话句柄', async () => {
+    const t = await addLedgerTask(USER, { title: '子PRD SPM 埋点' })
+    await claimLedgerTask(USER, t.id, { platform: 'claudecode', agentName: 'CC', jarvisTaskId: 'task-1' })
+
+    const r = await bindClaimTerminal(USER, 'task-1', {
+      workdir: '/Users/x/workspace/repo', branch: 'feat/spm',
+      claudeSessionId: 'sid-1', workspaceId: 'ws-1', surfaceId: 'sf-1',
+    })
+    expect(r?.ledgerTaskId).toBe(t.id)
+
+    const got = await getLedgerTask(USER, t.id)
+    const claim = got!.claims.at(-1)!
+    expect(claim.workdir).toBe('/Users/x/workspace/repo')
+    expect(claim.branch).toBe('feat/spm')
+    expect(claim.claudeSessionId).toBe('sid-1')
+    expect(claim.workspaceId).toBe('ws-1')
+    // 顶层也回显,看板卡片直接读
+    expect(got!.workdir).toBe('/Users/x/workspace/repo')
+    expect(got!.branch).toBe('feat/spm')
+  })
+
+  it('没有对应认领 → null(不凭空建)', async () => {
+    expect(await bindClaimTerminal(USER, 'task-404', { workdir: '/tmp' })).toBeNull()
+  })
+
+  it('patchClaimById:关窗重开后回写新 workspace 句柄', async () => {
+    const t = await addLedgerTask(USER, { title: 'y' })
+    const { claim } = await claimLedgerTask(USER, t.id, { platform: 'claudecode', agentName: 'CC', jarvisTaskId: 'task-2' })
+    const updated = await patchClaimById(USER, t.id, claim.claimId, { workspaceId: 'ws-new', surfaceId: 'sf-new' })
+    const c = updated!.claims.find(x => x.claimId === claim.claimId)!
+    expect(c.workspaceId).toBe('ws-new')
+    expect(c.surfaceId).toBe('sf-new')
+  })
+})
+
+describe('票据绑定(WorkItem = 账本条目)', () => {
+  it('写入 ticketKey + ticket 后可按票反查', async () => {
+    const t = await addLedgerTask(USER, { title: 'JimDB 排查' })
+    await bindLedgerTicket(USER, t.id, {
+      ticketKey: 'jdsme:group:10236904239',
+      ticket: { kind: 'group', chatId: '10236904239', chatName: '群 10236904239' },
+    })
+    const got = await getLedgerTask(USER, t.id)
+    expect(got?.ticketKey).toBe('jdsme:group:10236904239')
+    expect(got?.ticket?.chatId).toBe('10236904239')
+    // 1 Ticket : 1 WorkItem —— 同票再来一条应命中同一条工作项
+    const hit = await findLedgerByTicketKey(USER, 'jdsme:group:10236904239')
+    expect(hit?.id).toBe(t.id)
+  })
+
+  it('没绑过票 → 反查为空', async () => {
+    expect(await findLedgerByTicketKey(USER, 'jdsme:group:999')).toBeNull()
   })
 })

@@ -80,6 +80,7 @@ export function RunningPage() {
   const [queue, setQueue] = useState<{ pending: number; thinking: boolean } | null>(null)
   const [heartbeat, setHeartbeat] = useState<any>(null)
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([])
+  const [approvalMsg, setApprovalMsg] = useState('')
   const [runningTasks, setRunningTasks] = useState<Array<{ taskId: string; name: string }>>([])
   const [counts, setCounts] = useState<{ conversation: number; artifacts: number; tasks: number }>({ conversation: 0, artifacts: 0, tasks: 0 })
   const [filter, setFilter] = useState<'all' | 'dropped' | 'direct'>('all')
@@ -109,14 +110,37 @@ export function RunningPage() {
 
   const decide = async (id: string, action: 'approve' | 'reject', withGroup = false) => {
     try {
-      await postJSON(`/api/approvals/${encodeURIComponent(id)}/decide`, { action, withGroup })
+      const r = await postJSON<{
+        ok?: boolean; error?: string
+        approval?: { ledgerTaskId?: string; invalidMembers?: string[] }
+      }>(`/api/approvals/${encodeURIComponent(id)}/decide`, { action, withGroup })
+      if (r?.ok === false) {
+        setApprovalMsg(r.error || '操作失败')
+      } else if (action === 'approve') {
+        const invalid = r?.approval?.invalidMembers ?? []
+        setApprovalMsg(invalid.length
+          ? `已登记到任务账本,但创建人没能拉进群(需手动拉):${invalid.join('、')}`
+          : `已登记到任务账本,未开始执行;需要开工时在任务账本里派发。${withGroup ? '对接群已创建。' : ''}`)
+      }
       load()
-    } catch { /* 静默,列表刷新见分晓 */ }
+    } catch (err) {
+      setApprovalMsg(`操作失败:${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   const clearMemory = async () => {
     if (!window.confirm('清空记忆:对话+执行痕迹+派生状态全部删除,不可逆。确认?')) return
-    await postJSON('/api/memory/reset', {})
+    try {
+      const res = await postJSON<{ ok?: boolean; error?: string }>('/api/memory/reset', {})
+      if (!res?.ok) {
+        // 409(有任务在跑)等后端拒绝:明确提示,不能静默
+        window.alert(res?.error || '清空失败,请稍后再试')
+        return
+      }
+    } catch {
+      window.alert('清空失败,请检查网络后重试')
+      return
+    }
     load()
   }
 
@@ -197,17 +221,19 @@ export function RunningPage() {
         </div>
         <div className="run-card">
           <div className="run-card-head"><span className="run-card-title amber">待审批</span></div>
+          <div className="run-hint" style={{ marginBottom: 6 }}>批准 = 只登记到任务账本,不会自动开始执行。</div>
           {pendingApprovals.length === 0 && <div className="run-empty">队列为空。</div>}
           {pendingApprovals.map(a => (
             <div key={a.id} className="run-approval">
               <div>{a.title} <span className="run-hint">{a.id} · policy {a.policyVersion}</span></div>
               <div className="run-actions">
-                <button className="run-btn primary" onClick={() => decide(a.id, 'approve', true)} title="建京ME 对接群并拉创建人,完成后汇报回群">批准并拉群</button>
-                <button className="run-btn" onClick={() => decide(a.id, 'approve')}>仅批准</button>
+                <button className="run-btn primary" onClick={() => decide(a.id, 'approve', true)} title="建京ME 对接群并登记到任务账本(不立即执行;创建人拉不进来会提示)">批准并拉群</button>
+                <button className="run-btn" onClick={() => decide(a.id, 'approve')} title="只登记到任务账本,之后在账本里派发">仅批准</button>
                 <button className="run-btn" onClick={() => decide(a.id, 'reject')}>驳回</button>
               </div>
             </div>
           ))}
+          {approvalMsg && <div className="run-hint" style={{ marginTop: 8 }}>{approvalMsg}</div>}
         </div>
       </div>
 

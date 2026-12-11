@@ -1,6 +1,6 @@
 import { XingyunClient } from './xingyun-client.js'
 import { getXingyunInstance } from './xingyun.js'
-import { addLedgerTask, getLedgerTask, listLedgerTasks, updateLedgerTask } from '../../jarvis/ledger.js'
+import { addLedgerTask, getLedgerTask, listLedgerTasks, updateLedgerTask, bindLedgerTicket } from '../../jarvis/ledger.js'
 import { docPut } from '../../shared/docs.js'
 
 /**
@@ -22,10 +22,14 @@ export interface XingyunSyncDiff {
 }
 
 /** 拉取当前迭代 + 账本对账。cookie 失效等错误原样抛出(调用方决定如何播报)。client 可注入(单测)。 */
-export async function syncXingyunIteration(userId: string, client: XingyunClient = new XingyunClient()): Promise<XingyunSyncDiff> {
+export async function syncXingyunIteration(
+  userId: string,
+  client: XingyunClient = new XingyunClient(),
+  opts: { includeDone?: boolean } = {},
+): Promise<XingyunSyncDiff> {
   const cfg = await getXingyunInstance(userId)
   if (!cfg.sprintId) throw new Error('行云迭代未配置(配置页 → 事件源 → sprintId)')
-  const tasks = await client.fetchCurrentIterationTasks(cfg.sprintId)
+  const tasks = await client.fetchCurrentIterationTasks(cfg.sprintId, undefined, { includeDone: opts.includeDone === true })
 
   const diff: XingyunSyncDiff = { at: new Date().toISOString(), total: tasks.length, added: [], closed: [] }
   const openCardIds = new Set<string>()
@@ -40,7 +44,24 @@ export async function syncXingyunIteration(userId: string, client: XingyunClient
       title: t.title,
       ...(description ? { description } : {}),
     })
-    if (isNew) diff.added.push({ ledgerId: `xingyun:${t.cardId}`, title: t.title, cardUrl: t.cardUrl, statusDesc: t.statusDesc })
+    // 票据信息落到账本上:卡片号 + 卡片链接,账本上可直接点开行云
+    await bindLedgerTicket(userId, `xingyun:${t.cardId}`, {
+      ticketKey: `xingyun:${t.cardId}`,
+      ticket: {
+        kind: 'card',
+        chatId: t.cardId,
+        chatName: t.title,
+        cardCode: t.cardId,
+        ...(t.cardUrl ? { cardUrl: t.cardUrl } : {}),
+      },
+    }).catch(() => {})
+    if (isNew) {
+      diff.added.push({ ledgerId: `xingyun:${t.cardId}`, title: t.title, cardUrl: t.cardUrl, statusDesc: t.statusDesc })
+      // 含已完成模式下,新拉进来的已完成卡直接标 done(它们本来就已经结束了)
+      if (t.statusDesc.includes('已完成')) {
+        await updateLedgerTask(userId, `xingyun:${t.cardId}`, { status: 'done' }, { actor: 'user', note: '行云卡片已完成,同步时直接入账为已完成' }).catch(() => {})
+      }
+    }
   }
 
   // 行云侧已消失的卡:详情确认确实关闭(code=7)→ 账本任务自动 done;被挪到别的迭代则跳过

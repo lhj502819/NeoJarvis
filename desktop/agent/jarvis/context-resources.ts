@@ -3,6 +3,7 @@ import { getTaskDetail } from '../task/manager.js'
 import { getArtifactContent } from '../shared/artifact-content.js'
 import { getTimeline } from './timeline-store.js'
 import { redactSecrets } from '../shared/redact.js'
+import { listLedgerTasks, getLedgerTask, ledgerCardLine } from './ledger.js'
 
 /**
  * 读资源表(superagent-v2 P1,docs/superagent-design-v2.md):
@@ -36,6 +37,8 @@ export const RESOURCE_GRAMMAR = [
   'artifact/<artifactId>: 制品全文(长文分页)',
   'trace/<traceId>: 工具调用轨迹详情',
   'timeline/<messageId>: 该条回复的思考/工具时间线',
+  'ledger: 任务账本卡片列表(行云/本地/京ME 统一账本,分页)',
+  'ledger/<taskId>: 账本任务详情(认领历史/产物/上线待办/备注)',
 ].join('\n')
 
 export type ReadScope = { role: 'jarvis' } | { role: 'worker'; taskId: string }
@@ -126,6 +129,21 @@ export async function readResource(userId: string, resource: string, opts: PageO
     return `${JSON.stringify({ ...page, items: page.items.map(taskCard) }, null, 1)}`
   }
 
+  // ── ledger(任务账本:行云/本地/京ME 统一账本,仅 Jarvis 层) ──
+  if (resource === 'ledger') {
+    if (isWorker) refuse('任务账本仅 Jarvis 可读')
+    const tasks = await listLedgerTasks(userId, { includeClosed: true })
+    const page = listPage(tasks, opts)
+    return `${JSON.stringify({ ...page, items: page.items.map(ledgerCardLine) }, null, 1)}`
+  }
+  if (resource.startsWith('ledger/')) {
+    if (isWorker) refuse('任务账本仅 Jarvis 可读')
+    const ledgerId = resource.slice('ledger/'.length)
+    const task = await getLedgerTask(userId, ledgerId)
+    if (!task) refuse(`账本任务 ${ledgerId} 不存在`)
+    return jsonPage(resource, task, opts)
+  }
+
   // ── message/<id> ──
   if (resource.startsWith('message/')) {
     if (isWorker) refuse('对话消息仅 Jarvis 可读(小弟的输入由系统投递)')
@@ -173,8 +191,9 @@ export async function readResource(userId: string, resource: string, opts: PageO
     const id = resource.slice('trace/'.length)
     try {
       const row = await serverGet<{ toolName: string; args: string; resultText: string | null; isError: boolean }>(userId, `/api/tool-traces/${encodeURIComponent(id)}`)
-      const body = `tool: ${row.toolName}\nisError: ${row.isError}\nargs: ${preview(row.args ?? '', 1000)}\nresult: ${preview(row.resultText ?? '', 2000)}`
-      return textPage(resource, body, opts)
+      // prompt 里只放了索引卡;这里是展开后的明细,全文交给 textPage 分页(4K 默认 / 8K 上限)
+      const body = `tool: ${row.toolName}\nisError: ${row.isError}\nargs:\n${row.args ?? ''}\n\nresult:\n${row.resultText ?? '(空)'}`
+      return textPage(resource, redactSecrets(body), opts)
     } catch (err) {
       if (err instanceof Error && / -> 404\b/.test(err.message)) refuse(`轨迹 ${id} 不存在`)
       throw err

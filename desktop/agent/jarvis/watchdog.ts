@@ -4,6 +4,7 @@ import { bus } from '../a2a/bus.js'
 import { broadcast } from './sse.js'
 import { pushProactiveMessage } from './proactive.js'
 import { getSettings } from './persona.js'
+import { getLedgerTask } from './ledger.js'
 
 /**
  * Watchdog —— 值班经理(docs/superagent-design.md §2)。
@@ -36,6 +37,8 @@ export interface SubtaskWatchInput {
   lastTurnAt: string | null
   hasLiveSession: boolean
   retryCount: number
+  /** 执行载体:claude-code=外部终端会话(不限总时长,沉默阈值放宽) */
+  executor?: string
 }
 
 /**
@@ -48,12 +51,18 @@ export function evaluateSubtaskRisk(
 ): WatchdogSignal | null {
   const t = thresholds ?? (() => { const w = getSettings().watchdog; return { idleMin: w.idleMin, maxMin: w.maxMin } })()
   if (input.status !== 'running') return null
+  // 外部终端会话不套"总时长超限"这条 —— 它本来就可能跑很久,而且我们已经取消了自动超时判死。
+  // 沉默阈值也放宽(默认的 10 分钟对长思考太紧)。
+  const external = input.executor === 'claude-code'
+  const idleLimit = external ? Math.max(t.idleMin * 3, 30) : t.idleMin
 
   const startedMs = Date.parse(input.startedAt)
   const runMin = Number.isFinite(startedMs) ? (now.getTime() - startedMs) / 60_000 : 0
 
-  // 僵尸:派单超过宽限期仍无 live 会话
-  if (!input.hasLiveSession && runMin > ZOMBIE_GRACE_MIN) {
+  // 僵尸:派单超过宽限期仍无 live 会话。
+  // 外部终端会话不在内存 bus 里(永远 hasLiveSession=false),这条跳过 ——
+  // 它的"没起来"由派单后的启动自检负责,不该被误报成掉线。
+  if (!external && !input.hasLiveSession && runMin > ZOMBIE_GRACE_MIN) {
     return { kind: 'zombie', detail: `执行会话已不存在(任务挂了 ${Math.floor(runMin)} 分钟)` }
   }
 
@@ -62,13 +71,13 @@ export function evaluateSubtaskRisk(
   const activityMs = Date.parse(activityAt)
   if (Number.isFinite(activityMs)) {
     const idleMin = (now.getTime() - activityMs) / 60_000
-    if (idleMin > t.idleMin) {
+    if (idleMin > idleLimit) {
       return { kind: 'idle', detail: `${Math.floor(idleMin)} 分钟没有新进展` }
     }
   }
 
-  // 跑太久
-  if (runMin > t.maxMin) {
+  // 跑太久(外部终端会话不判这条)
+  if (!external && runMin > t.maxMin) {
     return { kind: 'overtime', detail: `已经跑了 ${Math.floor(runMin)} 分钟` }
   }
 
@@ -87,14 +96,20 @@ const SIGNAL_TEXT: Record<WatchdogSignalKind, (ctx: { agentName: string; taskNam
   repeat_fail: c => `「${c.taskName}」${c.detail}还是黑,继续重试大概率白费。要不要换个思路?(子任务 ${c.subtaskId})`,
 }
 
-// 提醒去重:同一子任务 10 分钟内只提醒一次
-const lastNotifiedAt = new Map<string, number>()
-const DEDUP_MS = 10 * 60_000
+// 提醒退避:同一子任务首次 10 分钟,之后逐级拉长(30 分钟 / 2 小时 / 6 小时封顶)。
+// 取消"超时自动判死"后,卡住的单子不会自己消失,无限次每 10 分钟提醒只会变成噪音。
+const BACKOFF_MS = [10 * 60_000, 30 * 60_000, 2 * 3600_000, 6 * 3600_000]
+const notifyState = new Map<string, { at: number; count: number }>()
 
 function shouldNotify(subtaskId: string, now: Date): boolean {
-  const last = lastNotifiedAt.get(subtaskId) ?? 0
-  if (now.getTime() - last < DEDUP_MS) return false
-  lastNotifiedAt.set(subtaskId, now.getTime())
+  const s = notifyState.get(subtaskId)
+  if (!s) {
+    notifyState.set(subtaskId, { at: now.getTime(), count: 1 })
+    return true
+  }
+  const gap = BACKOFF_MS[Math.min(s.count, BACKOFF_MS.length - 1)]
+  if (now.getTime() - s.at < gap) return false
+  notifyState.set(subtaskId, { at: now.getTime(), count: s.count + 1 })
   return true
 }
 
@@ -113,16 +128,23 @@ async function checkUser(userId: string): Promise<void> {
   const activeTasks = await getActiveTasks(userId)
   const now = new Date()
   for (const task of activeTasks) {
+    // 账本「关联已有会话」的执行单:人的节奏(可能过两天再改一句),不催
+    const ledger = task.workItemId ? await getLedgerTask(userId, task.workItemId).catch(() => null) : null
+    const boundSession = !!ledger?.bindings?.session
     for (const st of task.subtasks) {
       if (st.status !== 'running') continue
+      if (boundSession && st.executor === 'claude-code') continue
       const lastTurnAt = await lastTurnAtOf(st.id, st.startedAt ?? st.updatedAt)
       const signal = evaluateSubtaskRisk({
         status: st.status,
         startedAt: st.startedAt ?? st.createdAt,
         updatedAt: st.updatedAt,
-        lastTurnAt,
+        // 没有回合记录的子任务(claude-code 终端执行单)用 updated_at 当活动时间:
+        // 它的 progress 回报只更新子任务行、不落回合,否则健康的外部会话会被误报"没动静"。
+        lastTurnAt: lastTurnAt ?? st.updatedAt,
         hasLiveSession: bus.isRegistered(st.id),
         retryCount: st.retryCount ?? 0,
+        executor: st.executor,
       }, now)
       if (!signal) continue
       if (!shouldNotify(st.id, now)) continue

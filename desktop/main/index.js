@@ -44,8 +44,10 @@ let mainWindow = null
 function buildServerEnv() {
   return {
     ...process.env,
-    // 数据层走 Java(server-client.ts 读这个变量,默认也是 8080)
-    JARVIS_SERVER_URL: process.env.JARVIS_SERVER_URL || 'http://localhost:8080',
+    // 数据层:v0.4 起是进程内 SQLite(shared/store.ts),不再需要 Java。
+    // JARVIS_SERVER_URL 只是回滚开关 —— 显式设了才透传;不要再默认指向 :8080,
+    // 否则 Java 没起时整个智能层在启动阶段就被 fetch failed 打死。
+    ...(process.env.JARVIS_SERVER_URL ? { JARVIS_SERVER_URL: process.env.JARVIS_SERVER_URL } : {}),
     // 智能层端口(与主进程 TS_SERVER_PORT 保持一致;config.ts 读这个变量)
     JARVIS_PORT: String(TS_SERVER_PORT),
     // 单机桌面模式标记(智能层目前未消费,预留;设置无害)
@@ -56,6 +58,17 @@ function buildServerEnv() {
     // TODO(BYOK): 后续从 macOS keychain 读取,不再依赖启动环境。
   }
 }
+
+// ═══ IPC: 打开外部链接(京ME 深链 / 网页) ═══
+// 渲染进程里 <a href="jdme://..."> 会被 Electron 当成页内导航并失败;
+// 统一走主进程 shell.openExternal,并限制协议防注入。
+ipcMain.handle('shell:open-external', async (_event, url) => {
+  if (typeof url !== 'string' || !/^(https?:\/\/|jdme:\/\/|timline:\/\/)/i.test(url)) {
+    throw new Error('blocked url scheme')
+  }
+  await shell.openExternal(url)
+  return true
+})
 
 // ═══ IPC: 制品文件读取(v0.3 file-store) ═══
 // v0.3 后制品正文写到 `~/.jarvis/artifacts/{userId}/{id}.{ext}`,Java 只返回 uri。

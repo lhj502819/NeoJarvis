@@ -44,11 +44,16 @@ export interface MessageTraces {
   traces: ToolTraceRowDTO[]
 }
 
-/** 上下文层截断阈值(字符数)。 */
-const RESULT_TEXT_CONTEXT_LIMIT = 5_000
-const ARGS_CONTEXT_LIMIT = 2_000
+/**
+ * 上下文层只放"索引卡片"(Inline & Spill 的 Inline 半边):
+ * 每条工具一行 —— 工具名 + 结果态 + 入参/结果各取开头一小段 + read_context 读指针。
+ * 需要明细时模型自己 read_context 'trace/<id>' 或 'timeline/<messageId>' 展开,
+ * 不再把 5K 原始返回整段灌进每次 think(实测曾占 17.6K/轮,是 prompt 最大的一段)。
+ */
+const ARGS_PREVIEW_LIMIT = 80
+const RESULT_PREVIEW_LIMIT = 160
 /** 整段注入的硬上限,超过则丢弃最老的 messageTraces。 */
-const SECTION_TOTAL_LIMIT = 30_000
+const SECTION_TOTAL_LIMIT = 6_000
 
 /**
  * 拉最近 N 条 role='jarvis' 消息的工具调用轨迹。
@@ -91,11 +96,11 @@ export async function getRecentJarvisToolTraces(
   }
 }
 
-/** 截断到 limit 字符,超阈值追加省略提示。 */
-function truncate(text: string | null, limit: number, hint: string): string | null {
-  if (!text) return null
-  if (text.length <= limit) return text
-  return text.slice(0, limit) + `\n[...省略,${hint}]`
+/** 折叠空白并截到 limit 字(卡片预览的唯一实现)。 */
+function oneLine(text: string | null, limit: number): string {
+  if (!text) return ''
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length <= limit ? flat : flat.slice(0, limit) + '…'
 }
 
 /** 美化 args JSON(已经是字符串),失败兜底原样。 */
@@ -108,28 +113,41 @@ function prettyArgs(argsJson: string): string {
   }
 }
 
-/** 把一组 trace 拼成一段文字(时间倒序,最新在前)。 */
-function formatTracesBlock(items: MessageTraces[]): string {
-  const lines: string[] = []
-  for (const item of items) {
-    const ago = formatRelative(item.timestamp)
-    const contentPreview = item.content.slice(0, 60).replace(/\n/g, ' ')
-    lines.push(`[${ago}] 你回复 Sir:"${contentPreview}${item.content.length > 60 ? '...' : ''}"`)
-    for (const t of item.traces) {
-      const args = truncate(prettyArgs(t.args), ARGS_CONTEXT_LIMIT, `args 超 ${ARGS_CONTEXT_LIMIT} 字符`)
-      const result = truncate(t.resultText, RESULT_TEXT_CONTEXT_LIMIT, `result 超 ${RESULT_TEXT_LIMIT_HUMAN}`)
-      lines.push(`  🔧 ${t.toolName}`)
-      if (args) lines.push(`     args: ${redactSecrets(args)}`)
-      if (result) {
-        lines.push(`     → ${redactSecrets(result)}${t.truncated ? ' [库里已截断]' : ''}${t.isError ? ' [错误]' : ''}`)
-      }
-    }
-    lines.push('')
+/** 一条工具调用 → 一行卡片(工具名 + 部分内容 + 读指针)。 */
+function toolCardLine(t: ToolTraceRowDTO): string {
+  const rawArgs = prettyArgs(t.args)
+  const argLen = rawArgs.length
+  const resLen = t.resultText?.length ?? 0
+  const parts = [`  🔧 ${t.toolName}${t.isError ? ' [错误]' : ' ✓'}`]
+  if (rawArgs && rawArgs !== '{}') {
+    parts.push(`入参(${argLen}字): ${oneLine(redactSecrets(rawArgs), ARGS_PREVIEW_LIMIT)}`)
   }
-  return lines.join('\n').trimEnd()
+  if (resLen > 0) {
+    parts.push(`结果(${resLen}字): ${oneLine(redactSecrets(t.resultText!), RESULT_PREVIEW_LIMIT)}`)
+  }
+  parts.push(`明细 read_context 'trace/${t.id}'`)
+  return parts.join(' · ')
 }
 
-const RESULT_TEXT_LIMIT_HUMAN = '5K'
+/** 把一组 trace 拼成卡片段(时间倒序,最新在前);超预算从最老的丢。 */
+function formatTracesBlock(items: MessageTraces[]): string {
+  const kept: string[] = []
+  let totalLen = 0
+  for (const item of items) {
+    const ago = formatRelative(item.timestamp)
+    const contentPreview = oneLine(item.content, 60)
+    const lines = [
+      `[${ago}] 你回复 Sir:"${contentPreview}" · timeline/${item.messageId}`,
+      ...item.traces.map(toolCardLine),
+      '',
+    ]
+    const block = lines.join('\n')
+    if (totalLen + block.length > SECTION_TOTAL_LIMIT) break
+    kept.push(block)
+    totalLen += block.length
+  }
+  return kept.join('\n').trimEnd()
+}
 
 /** 相对时间(几秒前 / 几分钟前 / 几小时前)。 */
 function formatRelative(ts: number): string {
@@ -141,28 +159,14 @@ function formatRelative(ts: number): string {
 }
 
 /**
- * 把工具调用轨迹拼成 prompt 段落。整体超 SECTION_TOTAL_LIMIT 时从最老的开始丢。
+ * 把工具调用轨迹拼成 prompt 段落。这只是索引:明细用 read_context 'trace/<id>' 展开。
+ * 整体超 SECTION_TOTAL_LIMIT 时从最老的开始丢。
  * 输入空数组 → 返回空字符串(调用方据此决定是否插入 ## 段落头)。
  */
 export function formatToolTracesForPrompt(items: MessageTraces[]): string {
   if (items.length === 0) return ''
-
-  // 从最新往最老拼,超总长就停(老的丢掉)
-  const kept: MessageTraces[] = []
-  let totalLen = 0
-  for (const item of items) {
-    // 估算这条 block 长度:content + 每 trace 的 args/result 摘要
-    const estLen = item.content.length
-      + item.traces.reduce((s, t) => s + t.args.length + (t.resultText?.length ?? 0) + 100, 0)
-    if (totalLen + estLen > SECTION_TOTAL_LIMIT) break
-    kept.push(item)
-    totalLen += estLen
-  }
-
-  if (kept.length === 0) return ''
-  const block = formatTracesBlock(kept)
+  const block = formatTracesBlock(items)
   if (!block) return ''
-
-  return `## 你最近的工具调用轨迹(供理解上下文,知道你之前调过什么、返回了什么)
+  return `## 你最近的工具调用轨迹(索引卡:工具名 + 部分内容;完整入参/返回用 read_context 'trace/<id>',思考过程用 'timeline/<messageId>')
 ${block}`
 }

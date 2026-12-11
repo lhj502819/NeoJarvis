@@ -43,6 +43,13 @@ vi.mock('../../agent/a2a/client.js', () => ({
 }))
 vi.mock('../../agent/a2a/adhoc.js', () => ({ listAdhocAgents: async () => [] }))
 
+// 执行者自带的群消息(B 方案):有就原样转发,不再让 LLM 重写
+let groupNoteFixture: string | null = null
+vi.mock('../../agent/jarvis/subtask-group-note.js', () => ({
+  getGroupNote: async () => groupNoteFixture,
+  saveGroupNote: async () => {},
+}))
+
 // getTask 返回一个已结算任务(completed,带聚合 result)
 let taskFixture: any = null
 vi.mock('../../agent/task/manager.js', () => ({
@@ -66,6 +73,7 @@ function completedTask(result = '## 文案\n定稿内容\n\n## 演示文稿\nHTM
 }
 
 beforeEach(() => {
+  groupNoteFixture = null
   bufferCalls.length = 0
   lockReleases = 0
   rawLlmBehavior = async () => ''
@@ -114,5 +122,35 @@ describe('finalizeAndReport（问题1:汇报必定落库、绝不静默）', () 
     await finalizeAndReport(USER, TASK)
     expect(bufferCalls.length).toBe(1)
     expect(bufferCalls[0].content).toContain('未成')
+  })
+})
+
+describe('finalizeAndReport（B 方案:执行者自带群消息直发）', () => {
+  it('有 groupNote → 原样落库,不调 LLM', async () => {
+    groupNoteFixture = '按钮文案已固定为「生成原型」,两处置灰完成,分支 feat/x 未 push。'
+    let llmCalled = false
+    rawLlmBehavior = async () => { llmCalled = true; return '不该出现' }
+    await finalizeAndReport(USER, TASK)
+    expect(llmCalled).toBe(false)
+    expect(bufferCalls.at(-1)?.content).toContain('已固定为「生成原型」')
+  })
+
+  it('failed 任务即使有 groupNote 也走 LLM(失败要收口,不能只转述)', async () => {
+    groupNoteFixture = '失败说明'
+    let llmCalled = false
+    rawLlmBehavior = async () => { llmCalled = true; return '失败汇报' }
+    taskFixture = { ...completedTask('## 结果\n半途失败'), status: 'failed' }
+    await finalizeAndReport(USER, TASK)
+    expect(llmCalled).toBe(true)
+  })
+})
+
+describe('P0:回群失败必须留痕(不许静默)', () => {
+  it('执行者写了群消息、但找不到来源聊天 → 对话流里留一条 [未回群]', async () => {
+    groupNoteFixture = '已修完,分支 feat/x'
+    await finalizeAndReport(USER, TASK)
+    const texts = bufferCalls.map(c => c.content).join('\n')
+    expect(texts).toContain('[未回群]')
+    expect(texts).toContain('找不到来源聊天')
   })
 })

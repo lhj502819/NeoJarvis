@@ -99,9 +99,9 @@
 }
 .monitor-close:hover { background: var(--bg-hover); color: var(--text); }
 
-/* 关闭后的悬浮唤起钮:除"运行"页外,所有页面右上角可见 */
+/* 关闭后的悬浮唤起钮:放右下角,避免挡住页面右上角的操作按钮(账本/配置等) */
 .monitor-fab {
-  position: fixed; top: 14px; right: 16px; z-index: 40;
+  position: fixed; bottom: 24px; right: 24px; z-index: 40;
   display: flex; align-items: center; gap: 6px;
   padding: 6px 12px; border-radius: var(--radius-full);
   border: 1px solid var(--border); background: var(--panel-bg);

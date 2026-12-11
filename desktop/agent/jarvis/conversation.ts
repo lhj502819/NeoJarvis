@@ -10,11 +10,29 @@ import type { ChatImage } from '../shared/types.js'
 
 const MAX_BUFFER_TURNS = 20
 
-export async function addToBuffer(userId: string, role: 'user' | 'jarvis', content: string, artifactId?: string, imageIds?: string[]): Promise<number> {
+export interface MemoryMeta {
+  /** 归属票据(推荐):jdsme:group:<id> / xingyun:<cardId> / local:web */
+  ticketKey?: string
+  /** 附加归属:执行单 / 子任务 / 事件性质,便于溯源 */
+  meta?: Record<string, unknown>
+}
+
+export async function addToBuffer(
+  userId: string,
+  role: 'user' | 'jarvis',
+  content: string,
+  artifactId?: string,
+  imageIds?: string[],
+  memory?: MemoryMeta,
+): Promise<number> {
   // POST /api/conversation/messages appends to the user's latest session (server picks/creates it).
   // Undefined artifactId/imageIds are dropped by JSON.stringify → Java stores NULL (mirrors old SQL).
   // 返回自增主键 id,供工具调用 traces 按 message_id 关联使用。
-  const { id } = await serverPost<{ id: number }>(userId, '/api/conversation/messages', { role, content, artifactId, imageIds })
+  const { id } = await serverPost<{ id: number }>(userId, '/api/conversation/messages', {
+    role, content, artifactId, imageIds,
+    ...(memory?.ticketKey ? { ticketKey: memory.ticketKey } : {}),
+    ...(memory?.meta ? { meta: memory.meta } : {}),
+  })
   return id
 }
 

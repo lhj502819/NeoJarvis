@@ -1,23 +1,20 @@
 import { useState, useEffect, useRef, type ReactNode } from 'react'
 import { useChat, useSSE, parseSubtaskEvent } from '../api/hooks'
 import { checkAuth, logout, type AuthUser } from '../api/auth'
+import { fetchJSON } from '../api/client'
 import { ChatPanel, type Artifact } from './ChatPanel'
 import { MonitorPanel } from './MonitorPanel'
 import { ExecutionModal } from './ExecutionModal'
 import { LoginPage } from './LoginPage'
-import { TasksPage } from '../pages/dashboard/TasksPage'
 import { TeamPage } from '../pages/dashboard/TeamPage'
-import { ArtifactsPage } from '../pages/dashboard/ArtifactsPage'
-import { SkillsPage } from '../pages/dashboard/SkillsPage'
-import { McpPage } from '../pages/dashboard/McpPage'
 import { ConfigPage } from '../pages/dashboard/ConfigPage'
-import { RunningPage } from '../pages/dashboard/RunningPage'
 import { LedgerPage } from '../pages/dashboard/LedgerPage'
+import MemoryPage from '../pages/dashboard/MemoryPage'
 import { CredentialsModal } from './CredentialsModal'
 import '../pages/dashboard/dashboard.css'
 import './Layout.css'
 
-type View = 'chat' | 'tasks' | 'team' | 'artifacts' | 'skills' | 'mcp' | 'config' | 'running' | 'schedule' | 'ledger'
+type View = 'chat' | 'ledger' | 'memory' | 'team' | 'config'
 
 /* ── Codex 式 16px 线性图标(stroke 跟随 currentColor)── */
 const Icon = {
@@ -72,18 +69,13 @@ const Icon = {
 /* 顶部动作区:只有一个对话流(历史对话 + 执行记录都在里面),没有"新任务"概念 */
 const PRIMARY_ACTIONS: Array<{ view: View; label: string; icon: ReactNode; noActive?: boolean }> = [
   { view: 'chat', label: '对话', icon: <Icon.chat /> },
-  { view: 'tasks', label: '搜索', icon: <Icon.search />, noActive: true },
-  { view: 'mcp', label: '插件', icon: <Icon.plugin /> },
-  { view: 'schedule', label: '定时任务', icon: <Icon.clock /> },
 ]
-/* 工作台分区(原六个视图的去重收纳) */
+/* 工作台分区(精简到真正每天用的入口;技能/插件/定时任务收进配置页) */
 const WORKBENCH_ITEMS: Array<{ view: View; label: string; icon: ReactNode }> = [
   { view: 'ledger', label: '任务账本', icon: <Icon.folder /> },
+  { view: 'memory', label: '记忆', icon: <Icon.folder /> },
   { view: 'team', label: '团队', icon: <Icon.folder /> },
-  { view: 'artifacts', label: '制品库', icon: <Icon.folder /> },
-  { view: 'skills', label: '技能', icon: <Icon.folder /> },
   { view: 'config', label: '配置', icon: <Icon.gear /> },
-  { view: 'running', label: '运行', icon: <Icon.clock /> },
 ]
 
 export default function Layout() {
@@ -204,6 +196,19 @@ function MainArea({ view, user }: { view: View; user: AuthUser }) {
   // 执行监控抽屉(Codex 式抽屉;有小弟跑起来自动唤起,手动关闭后同任务不反复弹)
   const [monitorOpen, setMonitorOpen] = useState(false)
   const knownRunningRef = useRef<Set<string>>(new Set())
+  // 正在跑的内置小弟(Claude Code 不算):悬浮钮只在真有执行时出现,并显示数量
+  const [runningWorkerIds, setRunningWorkerIds] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    fetchJSON<Array<{ subtaskId: string; recipeId: string; name?: string }>>('/api/agents')
+      .then(list => {
+        const ids = list
+          .filter(r => r.recipeId !== 'claude-code' && !r.name?.startsWith('ClaudeCode'))
+          .map(r => r.subtaskId)
+        setRunningWorkerIds(new Set(ids))
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     for (const evt of events) {
@@ -214,7 +219,19 @@ function MainArea({ view, user }: { view: View; user: AuthUser }) {
       // 新子任务进入 running → 自动展开监控抽屉(京ME/后台派活也生效)
       if (evt.type === 'subtask') {
         const p = parseSubtaskEvent(evt.content)
-        if (p?.status === 'running' && !knownRunningRef.current.has(p.subtaskId)) {
+        // 内置小弟才自动弹右侧监控;Claude Code 在外面的终端里跑,窗口本身就是监控,
+        // 自动弹只会挡住聊天(而且它没有回合/工具可看)。
+        // 双保险:executor 字段(新事件)+ agentName 前缀(老事件/漏带字段)任一命中都不弹。
+        const isTerminalAgent = p?.executor === 'claude-code' || !!p?.agentName?.startsWith('ClaudeCode')
+        if (p && !isTerminalAgent) {
+          setRunningWorkerIds(prev => {
+            const next = new Set(prev)
+            if (p.status === 'running') next.add(p.subtaskId)
+            else next.delete(p.subtaskId)
+            return next
+          })
+        }
+        if (p?.status === 'running' && !isTerminalAgent && !knownRunningRef.current.has(p.subtaskId)) {
           knownRunningRef.current.add(p.subtaskId)
           setMonitorOpen(true)
         }
@@ -256,27 +273,22 @@ function MainArea({ view, user }: { view: View; user: AuthUser }) {
             onToggleMonitor={() => setMonitorOpen(o => !o)}
           />
         )}
-        {view === 'tasks' && <div className="main-page-wrap"><TasksPage /></div>}
         {view === 'ledger' && <div className="main-page-wrap ledger-wrap"><LedgerPage /></div>}
+        {view === 'memory' && <div className="main-page-wrap"><MemoryPage /></div>}
         {view === 'team' && <div className="main-page-wrap"><TeamPage /></div>}
-        {view === 'artifacts' && <div className="main-page-wrap"><ArtifactsPage /></div>}
-        {view === 'skills' && <div className="main-page-wrap"><SkillsPage /></div>}
-        {view === 'mcp' && <div className="main-page-wrap"><McpPage /></div>}
         {view === 'config' && <div className="main-page-wrap"><ConfigPage /></div>}
-        {view === 'schedule' && <div className="main-page-wrap"><ConfigPage initialSection="schedule" /></div>}
-        {view === 'running' && <div className="main-page-wrap"><RunningPage /></div>}
       </div>
-      {view !== 'tasks' && monitorOpen && <MonitorPanel onClose={() => setMonitorOpen(false)} onOpen={(taskId, subtaskId) => setModal({ taskId, subtaskId })} />}
+      {monitorOpen && <MonitorPanel onClose={() => setMonitorOpen(false)} onOpen={(taskId, subtaskId) => setModal({ taskId, subtaskId })} />}
       {/* 关闭后任意页面可再唤起(对话页顶栏也有开关,其余页面靠这个悬浮钮) */}
-      {view !== 'tasks' && view !== 'chat' && !monitorOpen && (
+      {view !== 'chat' && !monitorOpen && runningWorkerIds.size > 0 && (
         <button
           className="monitor-fab"
           onClick={() => setMonitorOpen(true)}
-          title="展开执行中面板"
+          title={`展开执行中面板(${runningWorkerIds.size} 个内置小弟在跑)`}
           type="button"
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="3" /><line x1="15" y1="4" x2="15" y2="20" /></svg>
-          <span>执行中</span>
+          <span>执行中 {runningWorkerIds.size}</span>
         </button>
       )}
       {modal && <ExecutionModal taskId={modal.taskId} subtaskId={modal.subtaskId} onClose={() => setModal(null)} />}

@@ -106,8 +106,23 @@ const TOOLS = [
         status: { type: 'string', enum: ['progress', 'completed', 'failed'], description: '进度 / 完成 / 失败' },
         result: { type: 'string', description: '结果摘要或失败原因(completed/failed 必填)' },
         note: { type: 'string', description: '进度说明(progress 时用)' },
+        groupNote: { type: 'string', description: '**给来源群/私聊看的那段话**:completed 时强烈建议(3 行以内、纯文本、像人话);**progress 时带上它会立刻转发到群里**——Sir 在群里问「咋样了/说进展」时就用这个回。' },
       },
       required: ['subtaskId', 'status'],
+    },
+  },
+  {
+    name: 'claim_execution',
+    description: '认领执行现场(被 jarvis 派到本终端的执行者专用)。建好工作目录 / 克隆完仓库 / 切好分支之后**必须先调这个**,把实际工作目录和分支绑到 jarvis 的账本上 —— 之后 Sir 能在账本里看到目录、分支,并一键跳回这个终端;窗口关了也能用原会话恢复。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subtaskId: { type: 'string', description: '执行单 ID(派发指令里给的)' },
+        workdir: { type: 'string', description: '实际工作目录的绝对路径' },
+        branch: { type: 'string', description: '当前分支名' },
+        repo: { type: 'string', description: '仓库(git 地址或本地路径,可选)' },
+      },
+      required: ['subtaskId', 'workdir'],
     },
   },
 ]
@@ -146,9 +161,25 @@ async function callTool(name, args) {
     const status = String(args?.status ?? '').trim()
     if (!subtaskId || !['progress', 'completed', 'failed'].includes(status)) throw new Error('subtaskId 必填,status 必须是 progress|completed|failed')
     if (status !== 'progress' && !String(args?.result ?? '').trim()) throw new Error('completed/failed 必须带 result(结果摘要或失败原因)')
-    const r = await callBridge('/api/execution/report', { subtaskId, status, result: String(args?.result ?? ''), note: String(args?.note ?? '') })
+    const r = await callBridge('/api/execution/report', {
+      subtaskId, status,
+      result: String(args?.result ?? ''),
+      note: String(args?.note ?? ''),
+      groupNote: String(args?.groupNote ?? ''),
+    })
     if (!r.ok) throw new Error(r.error || '回报失败')
     return status === 'progress' ? '已登记开工。继续干活,完成/失败时再报一次。' : '已回报 jarvis,任务循环已更新。可以结束会话了。'
+  }
+  if (name === 'claim_execution') {
+    const subtaskId = String(args?.subtaskId ?? '').trim()
+    const workdir = String(args?.workdir ?? '').trim()
+    const branch = String(args?.branch ?? '').trim()
+    const repo = String(args?.repo ?? '').trim()
+    if (!subtaskId || !workdir) throw new Error('subtaskId 和 workdir 必填')
+    const r = await callBridge('/api/execution/claim', { subtaskId, workdir, branch, repo })
+    return r.ok
+      ? `已认领:${workdir}${branch ? ` @ ${branch}` : ''}${r.error ? `(${r.error})` : ''}。继续干活。`
+      : `认领失败:${r.error || '未知原因'}`
   }
   throw new Error(`未知工具:${name}`)
 }

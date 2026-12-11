@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { rename } from 'node:fs/promises'
 import { join } from 'node:path'
 import { docGet, docDelete, docList, docPut } from '../shared/docs.js'
@@ -25,6 +26,8 @@ export type TaskOrigin = {
   isOwner?: boolean
   /** 回报信道:xingyun = 需求卡来源,复盘不回京ME(P5) */
   channel?: 'jdsme' | 'xingyun'
+  /** 票据身份(行云卡 / 京ME 群 / 私聊)—— 同一 ticket 的任务共享上下文接力 */
+  ticketKey?: string
 }
 
 /** 旧 JSON 侧车一次性导入:首次按用户读空时执行,导入后旧文件改名 .migrated 留档。 */
@@ -78,14 +81,25 @@ async function legacyGet(taskId: string): Promise<TaskOrigin | null> {
 
 // ── 当前对话来源(think 生命周期内有效) ──
 // 事件路径进来的 think(),其 create_task 调用要能知道"这次对话从哪个聊天来"。
-// 模块级变量即可:同一用户的 think 被 brainLock 串行化,不会并发串台;web 路径不设置。
+// 并发车道(不同群并行处理)后全局变量会串台,所以来源只能挂在异步上下文里:
+// 每条 think 由 orchestrator 用 runWithOrigin 包裹,store 覆盖整条 await 链;
+// web 路径不包裹 → 读到 null(不登记来源)。
+const originAls = new AsyncLocalStorage<TaskOrigin | null>()
+/** 非车道路径的兜底(测试/同步调用用);车道内一律以 ALS 为准,不读这个。 */
 let currentOrigin: TaskOrigin | null = null
 
+/** 以指定来源执行一段异步逻辑(store 在整个 await 链里可见)。 */
+export function runWithOrigin<T>(origin: TaskOrigin | null, fn: () => T): T {
+  return originAls.run(origin, fn)
+}
+
+/** 仅用于非并发路径(单测、同步工具调用);正式事件处理走 runWithOrigin。 */
 export function setCurrentOrigin(origin: TaskOrigin | null): void {
   currentOrigin = origin
 }
 
 /** create_task 时读;读后不清,一次 think 里可能连建多个任务,都该登记。 */
 export function peekCurrentOrigin(): TaskOrigin | null {
-  return currentOrigin
+  const scoped = originAls.getStore()
+  return scoped !== undefined ? scoped : currentOrigin
 }

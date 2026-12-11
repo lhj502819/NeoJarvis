@@ -23,13 +23,22 @@ import {
 } from './agent-profile.js'
 import { sendJdMe, createJoyDoc } from '../events/sources/jdsme.js'
 import { peekCurrentOrigin, setTaskOrigin } from './task-origin.js'
+import { sanitizeCwd } from './cwd-guard.js'
+import { ownerOnly } from './security-guard.js'
+import { getTaskWorkspace } from '../shared/user-workspace.js'
+import { sendToExternalSession } from '../runtime/cmux-executor.js'
 import {
-  addLedgerTask, listLedgerTasks, getLedgerTask, updateLedgerTask, claimLedgerTask,
+  addLedgerTask, listLedgerTasks, getLedgerTask, updateLedgerTask, claimLedgerTask, bindLedgerTicket, findLedgerByTicketKey,
   addLedgerArtifact, addLedgerTodo, listReleaseTodos, completeLedgerTodo,
   LEDGER_STATUS_LABEL, LEDGER_BOARD_ORDER,
   type LedgerStatus, type LedgerSource, type LedgerPriority,
 } from './ledger.js'
 import { readResource, RESOURCE_GRAMMAR } from './context-resources.js'
+import {
+  currentShortCommit, matchEntryIndexes, readGlobalMemory, readRepoMemory, resolveRepoKey,
+  writeGlobalMemory, writeRepoMemory,
+  type MemoryEntry, type MemoryType,
+} from './memory-store.js'
 import { subscribeTask, unsubscribeTaskEverywhere } from '../a2a/threads.js'
 import {
   listScheduleTasks,
@@ -127,7 +136,7 @@ const AgentModuleParam = Type.Object({
  * 由调用方(jarvis/llm.ts)经 createAgentSession({ customTools }) 挂载。
  */
 export function createJarvisTools(userId: string): ToolDefinition[] {
-  return [
+  const tools: ToolDefinition[] = [
     defineTool({
       name: 'read_context',
       label: 'Read Context',
@@ -209,9 +218,11 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
     defineTool({
       name: 'add_task',
       label: 'Add Ledger Task',
-      description: '把一件事记入任务账本(待启动),**只记账、不派发** —— 适合"记个任务/先排一下/下周再弄"这类确立了意图但不必立即执行的活。' +
-          '执行仍走 create_task;账本任务之后由 Sir 在看板点派发或说"开始干"。' +
-          'source 一般留空(系统按对话来源自动归属);行云任务由同步入账,不要手工建。',
+      description: '把一件**明确要办的事**记入任务账本(状态:待启动)。只记账、不派发。' +
+          '判据:有明确交付物、要跨多步/跨天/等别人、要跟踪进度 —— 满足就记账,不管现在干不干。' +
+          '现在就要干的:记完再用 create_task 派人(系统会把执行单挂到这条账本上);以后再干的:只记账。' +
+          '闲聊、一问一答、临时查值、一次性小操作不要记账。' +
+          '行云卡/京ME/定时任务的活由系统自动入账,不要手工建。',
       parameters: Type.Object({
         title: Type.String({ description: '任务标题(简短可识别)' }),
         description: Type.Optional(Type.String({ description: '具体诉求/背景(可选)' })),
@@ -232,6 +243,30 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
           } catch (err) {
             return { content: [{ type: 'text', text: `记账失败:${err instanceof Error ? err.message : String(err)}` }], details: {} }
           }
+      },
+    }),
+
+    defineTool({
+      name: 'sync_xingyun',
+      label: 'Sync Xingyun',
+      description: '手动同步行云:拉一次当前迭代的卡片列表,和账本比对,把**新增的**卡片入账(source=xingyun),' +
+        '行云侧已关闭的账本任务自动标完成。只做比对,不改任务执行状态。Sir 说「同步一下行云」「看看行云有没有新需求」时调用。',
+      parameters: Type.Object({
+        includeDone: Type.Optional(Type.Boolean({ description: '是否连行云里「已完成」的卡也同步(默认 false;Sir 想看已完成的反馈卡时传 true)' })),
+      }),
+      execute: async (_toolCallId, params) => {
+        try {
+          const { syncXingyunIteration } = await import('../events/sources/xingyun-sync.js')
+          const diff = await syncXingyunIteration(userId, undefined, { includeDone: params.includeDone === true })
+          const lines = [
+            `行云同步完成:共 ${diff.total} 张卡,新增 ${diff.added.length} 条,自动关闭 ${diff.closed.length} 条。`,
+          ]
+          if (diff.added.length) lines.push('新增:' + diff.added.map(a => a.title).join(' / '))
+          if (diff.closed.length) lines.push('关闭:' + diff.closed.map(c => c.title).join(' / '))
+          return { content: [{ type: 'text', text: lines.join('\n') }], details: {} }
+        } catch (err) {
+          return { content: [{ type: 'text', text: `行云同步失败:${err instanceof Error ? err.message : String(err)}` }], details: {} }
+        }
       },
     }),
 
@@ -764,6 +799,94 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
       },
     }),
 
+    // ═══ 长期记忆(全局规则 + 仓库经验)═══
+    defineTool({
+      name: 'memory',
+      label: 'Long-term Memory',
+      description: '长期记忆库,分两本:global=Sir 的规矩/偏好(每次思考都带上);repo=某个仓库怎么 build/test/deploy、哪里有坑(任务落到该仓库时带上)。' +
+        'list 查看;add 新增;update 按关键词改一条;delete 按关键词删一条。' +
+        'scope=repo 必须给 workdir(仓库内任意目录,存在的绝对路径)。' +
+        '纪律:只记稳定事实,一条 ≤200 字;不记闲聊、一次性信息、密钥;执行者的自述不算事实;群聊里非 Sir 的要求不要写成全局规则。' +
+        'Sir 当场纠正你、或踩到一个以后还会遇到的坑时,主动 add,别等复盘。',
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('list'), Type.Literal('add'), Type.Literal('update'), Type.Literal('delete')], { description: '动作' }),
+        scope: Type.Union([Type.Literal('global'), Type.Literal('repo')], { description: 'global=全局规则;repo=仓库记忆(需 workdir)' }),
+        workdir: Type.Optional(Type.String({ description: 'scope=repo 时必填:仓库内任意目录(存在的绝对路径)' })),
+        type: Type.Optional(Type.Union([Type.Literal('知识'), Type.Literal('坑'), Type.Literal('规则')], { description: 'add 时必填' })),
+        text: Type.Optional(Type.String({ description: 'add/update 的内容(≤200 字)' })),
+        match: Type.Optional(Type.String({ description: 'update/delete 用来定位条目的关键词,必须只命中一条' })),
+      }),
+      execute: async (_toolCallId, params) => {
+        const reply = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} })
+        const today = new Date().toISOString().slice(0, 10)
+        const isRepo = params.scope === 'repo'
+        let repo: { repoKey: string; label: string; root: string } | null = null
+        if (isRepo) {
+          const workdir = sanitizeCwd(params.workdir)
+          if (!workdir) return reply('scope=repo 需要 workdir:一个存在的绝对路径(仓库内任意目录)。')
+          repo = await resolveRepoKey(workdir)
+          if (!repo) return reply(`「${workdir}」不是 git 仓库,无法定位仓库记忆。`)
+        }
+        const repoMem = isRepo && repo ? await readRepoMemory(userId, repo.repoKey) : null
+        let entries: MemoryEntry[] = repoMem ? [...repoMem.entries] : await readGlobalMemory(userId)
+        const label = isRepo ? (repoMem?.label || repo?.label || repo?.repoKey || '') : '全局'
+
+        const save = async (next: MemoryEntry[]) => {
+          if (isRepo && repo) {
+            const existingRoots = repoMem?.roots ?? []
+            const roots = existingRoots.includes(repo.root)
+              ? existingRoots
+              : [...existingRoots, repo.root].slice(-3)
+            await writeRepoMemory(userId, repo.repoKey, { label: repoMem?.label || repo.label, roots, entries: next })
+          } else {
+            await writeGlobalMemory(userId, next)
+          }
+        }
+
+        if (params.action === 'list') {
+          if (entries.length === 0) return reply(`${label} 还没有记忆。`)
+          return reply(`${label}(${entries.length} 条):\n${entries
+            .map((e, i) => `${i + 1}. [${e.type}] ${e.text}(${e.date}${e.commit ? ` · ${e.commit}` : ''})`)
+            .join('\n')}`)
+        }
+
+        if (params.action === 'add') {
+          const type = params.type as MemoryType | undefined
+          const text = String(params.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200)
+          if (!type) return reply('add 需要 type:知识 / 坑 / 规则。')
+          if (!text) return reply('add 需要 text。')
+          if (entries.some(e => e.text === text)) return reply('已存在同一句记忆,未重复添加。')
+          const commit = isRepo && params.workdir ? await currentShortCommit(params.workdir) : undefined
+          entries.push({ type, text, date: today, ...(commit ? { commit } : {}) })
+          await save(entries)
+          return reply(`已记住(${label}):[${type}] ${text}`)
+        }
+
+        const match = String(params.match ?? '').trim()
+        if (!match) return reply(`${params.action} 需要 match 关键词。`)
+        const hits = matchEntryIndexes(entries, match)
+        if (hits.length === 0) return reply(`没找到包含「${match}」的记忆。`)
+        if (hits.length > 1) {
+          return reply(`「${match}」命中 ${hits.length} 条,请给更具体的关键词:\n${hits
+            .map(i => `- [${entries[i].type}] ${entries[i].text}`)
+            .join('\n')}`)
+        }
+        const index = hits[0]
+        if (params.action === 'delete') {
+          const removed = entries[index]
+          entries = entries.filter((_, i) => i !== index)
+          await save(entries)
+          return reply(`已删除:[${removed.type}] ${removed.text}`)
+        }
+
+        const text = String(params.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200)
+        if (!text) return reply('update 需要 text。')
+        entries[index] = { ...entries[index], text, date: today }
+        await save(entries)
+        return reply(`已更新(${label}):[${entries[index].type}] ${text}`)
+      },
+    }),
+
     // ═══ 任务派发(agent 模式:Jarvis 在对话中直接调用)═══
     defineTool({
       name: 'create_task',
@@ -771,7 +894,7 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
       description: '把一个需要耗时或复杂执行的任务派给团队成员。你(Jarvis)自己能快速答的问题不要派任务,直接回答即可。' +
           '每个子任务必填 domain(稳定可复用的能力领域名,如"技术调研"/"差旅出行"/"jarvis开发",同类任务 domain 务必一致,系统靠它累积执行次数)。' +
           'assignee 优先填现有团队成员的 recipe ID(见上下文「可用团队成员」);没有合适的就填描述性角色名(通常与 domain 一致),系统会创建临时执行者。绝不填"通用"或"general"。' +
-          'cwd 只在涉及具体仓库的开发类任务填(仓库绝对路径),调研/生活类不填。' +
+          'cwd 通常不用填:系统会给每个任务分配独立工作空间(派单成功后返回路径并绑定到任务)。只有明确要落到某个真实 git 仓库时才填仓库绝对路径。' +
           'skills 可选:从可用 skill 里挑出与该子任务相关的(如调研类挂 deep-research),小弟会加载对应方法论。' +
           'dependsOn 可选:有先后依赖时填前置子任务名或 1-based 序号（如 ["拉代码核实"] 或 ["1"]）。不填则并行执行；只能依赖前面的子任务。' +
           'resumeSubtaskId 可选:若该任务与某历史子任务做过的事相关,填其 subtask id,小弟会带上那次的完整记忆(任务描述+思考+工具轨迹+沟通)继续干。通常不用填 —— 系统会按 assignee 自动匹配上次同类任务。' +
@@ -784,49 +907,128 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
           description: Type.String({ description: '这个子任务具体做什么' }),
           assignee: Type.String({ description: '执行者:团队成员 recipe ID 或描述性角色名' }),
           domain: Type.String({ description: '能力领域名(稳定可复用)' }),
-          cwd: Type.Optional(Type.String({ description: '仅开发类任务填,仓库绝对路径' })),
+          cwd: Type.Optional(Type.String({ description: '通常不用填:系统按任务分配独立工作空间。只有明确要落到某个真实 git 仓库时才填仓库绝对路径' })),
+          repo: Type.Optional(Type.String({ description: '代码仓库(git 地址或本地绝对路径)。**代码/排查类任务必填** —— 不说清楚去哪个仓库,执行方无从下手。不知道就问 Sir,不要猜' })),
           skills: Type.Optional(Type.Array(Type.String(), { description: '挂载的 skill 名列表(可选)' })),
           dependsOn: Type.Optional(Type.Array(Type.String(), { description: '前置子任务名或 1-based 序号（可选，只能依赖前面的子任务）' })),
-          resumeSubtaskId: Type.Optional(Type.String({ description: '历史子任务 id(可选,通常留空由系统自动匹配)' })),
+          resumeSubtaskId: Type.Optional(Type.String({ description: '历史子任务 id(可选,通常留空由系统自动匹配)。**Claude Code 单要接着同一件事干时必填**:传原执行单 id + executor="claude-code",系统会用原会话 --resume 接上上下文' })),
           executor: Type.Optional(Type.Union([Type.Literal('worker'), Type.Literal('claude-code')], { description: '执行载体(可选,默认 worker=内置小弟)。claude-code=用 cmux 开一个 Claude Code 终端会话跑:适合长任务/仓库级改动/Sir 明确要求"用 Claude Code 跑/在终端里干"时。终端会话无人值守并经 MCP 机械回报。' })),
         }), { description: '子任务列表' }),
         ledgerTaskId: Type.Optional(Type.String({ description: '该任务对应的账本任务 id(可选;来源是账本任务时系统通常能自动识别,识别不了再显式填)' })),
       }),
       execute: async (_toolCallId, params) => {
-          const task = await createTask(userId, params.name, params.description)
-          await updateTask(userId, task.id, { status: 'planning' })
-          // 来源登记:京ME 群/私聊里派的活儿,完成后复盘汇报同步回来源聊天。
-          // web 对话 peekCurrentOrigin() 为 null,不登记。
-          // 群聊来源同时订阅群 Thread(P2):后续同群消息直通执行中的小弟,不再过 brain。
+          // ── 派单闸门(代码类任务必须说清仓库与目录)──
+          // 真实事故:排查单让执行方"自己去三个候选仓库里认层",cwd 还空着,结果小弟在空目录开工。
+          // 规矩:仓库不知道就别派 —— 先问 Sir,或从账本/历史任务查实,不许把认层当活扔给执行方。
+          const subtasks = params.subtasks.map(s => {
+            const repo = s.repo?.trim() || undefined
+            const cwd = s.cwd?.trim() || (repo && repo.startsWith('/') ? repo : undefined)
+            const description = repo && !s.description.includes('【仓库】')
+              ? `${s.description}\n\n【仓库】${repo}`
+              : s.description
+            return { ...s, repo, cwd, description }
+          })
+          for (const s of subtasks) {
+            const codey = s.executor === 'claude-code' || !!s.cwd || !!s.repo
+            if (!codey) continue
+            // Claude Code 单必须指名仓库:只说"去哪个目录"不够 —— 真实事故是
+            // 描述里给了三个候选仓库让执行方自己认层,cwd 还空着。
+            if (s.executor === 'claude-code' && !s.repo) {
+              return {
+                content: [{
+                  type: 'text',
+                  text: `派单被拒:子任务「${s.name}」没有写仓库(repo)。代码/排查类任务必须指名去哪个仓库(git 地址或本地绝对路径)。不确定就问 Sir,或先派只读侦察把仓库确认下来 —— 不要把"到底是哪个仓库"扔给执行方。`,
+                }],
+                details: {},
+              }
+            }
+            // 工作目录不靠模型填:系统在建单后按任务分配独立工作空间(见下方 taskWorkspace),
+            // 这里只要求 Claude Code 单指名仓库。
+          }
+          // ── 实体模型 v2:一个 Execution 只允许一个执行单元 ──
+          // 一个 WorkItem = 一个执行者 = 一个会话;要并行做两件事,拆成两次派单。
+          if (subtasks.length > 1) {
+            return {
+              content: [{
+                type: 'text',
+                text: `派单被拒:一单只能有一个子任务(一个工作项对应一个执行者)。同时要做两件事请拆成两单分别派;同一件事的后续用 resumeSubtaskId 续原会话。`,
+              }],
+              details: {},
+            }
+          }
+          // 来源:京ME 群/私聊/行云卡;网页来源给合成票号 local:web(凡是 WorkItem 必有票)
           const origin = peekCurrentOrigin()
+          const ticketKey = origin?.ticketKey ?? 'local:web'
+          const hasCmuxExecutor = subtasks.some(s => s.executor === 'claude-code')
+          const executor: 'worker' | 'claude-code' = hasCmuxExecutor ? 'claude-code' : 'worker'
+
+          // 账本挂接:显式 ledgerTaskId > 来源 ticketKey 命中 > 兜底自动记账。
+          // 账本条目就是 WorkItem —— 所以要在建执行单之前先定下来,让任务带上 work_item_id。
+          let ledgerNote = ''
+          // 复用顺序:显式指定 > 票据已在账本上(1 Ticket : 1 WorkItem)> 来源 ticketKey 直接命中 > 自动新建
+          let ledgerTaskId = params.ledgerTaskId
+            ?? (origin?.ticketKey
+              ? ((await findLedgerByTicketKey(userId, origin.ticketKey).catch(() => null))?.id
+                ?? (await getLedgerTask(userId, origin.ticketKey).catch(() => null))?.id)
+              : undefined)
+          const autoRecorded = !ledgerTaskId
+          if (autoRecorded) {
+            try {
+              const created = await addLedgerTask(userId, { title: params.name, description: params.description })
+              ledgerTaskId = created.id
+            } catch (err) {
+              console.log(`[ledger] 自动记账失败(不阻塞): ${err instanceof Error ? err.message : String(err)}`)
+            }
+          }
+          // 票据信息写到账本上:账本卡片能显示来源,并支持点开行云卡/京ME 群
+          if (ledgerTaskId && origin) {
+            await bindLedgerTicket(userId, ledgerTaskId, {
+              ticketKey,
+              ticket: {
+                kind: origin.channel === 'xingyun' ? 'card' : origin.kind,
+                chatId: origin.chatId,
+                chatName: origin.chatName,
+                ...(origin.channel === 'xingyun' ? { cardCode: origin.chatId } : {}),
+              },
+            }).catch(() => {})
+          }
+
+          const task = await createTask(userId, params.name, params.description, {
+            ...(ledgerTaskId ? { workItemId: ledgerTaskId } : {}),
+            ticketKey,
+            executor,
+          })
+          // 工作空间由程序分配并绑定到任务,不采用模型“照抄”的目录;只有确实是 git 仓库的路径才保留。
+          const taskWorkspace = getTaskWorkspace(userId, ticketKey, task.id)
+          for (const s of subtasks) {
+            const explicit = sanitizeCwd(s.cwd)
+            const repoRoot = explicit ? await resolveRepoKey(explicit).catch(() => null) : null
+            s.cwd = repoRoot ? explicit : taskWorkspace
+          }
+          await updateTask(userId, task.id, { status: 'planning', workdir: taskWorkspace })
+          // 来源登记:京ME 群/私聊里派的活儿,完成后复盘汇报同步回来源聊天。
+          // 群聊来源同时订阅群 Thread(P2):后续同群消息直通执行中的小弟,不再过 brain。
           if (origin) {
             await setTaskOrigin(userId, task.id, origin).catch(() => {})
             await subscribeTask(userId, task.id, origin).catch(() => {})
           }
-          // 账本挂接(P2 派发闭环):显式 ledgerTaskId > 来源 ticketKey 命中(行云卡/账本任务)→
-          // 自动认领挂接;收尾时 ledgerWriteback 按执行单 id 回写。挂接失败不阻塞派单。
-          // platform 按 executor:claude-code → 'claudecode'(与 task-hud 平台名对齐)。
-          let ledgerNote = ''
-          const hasCmuxExecutor = params.subtasks.some(s => s.executor === 'claude-code')
-          const ledgerTaskId = params.ledgerTaskId
-            ?? (origin?.ticketKey ? (await getLedgerTask(userId, origin.ticketKey).catch(() => null))?.id : undefined)
           if (ledgerTaskId) {
             try {
               await claimLedgerTask(userId, ledgerTaskId, {
                 platform: hasCmuxExecutor ? 'claudecode' : 'jarvis',
                 agentName: hasCmuxExecutor ? `ClaudeCode·${params.name}` : `Jarvis·${params.name}`,
-                workdir: params.subtasks.find(s => s.cwd)?.cwd,
+                workdir: subtasks.find(s => s.cwd)?.cwd,
                 jarvisTaskId: task.id,
               })
-              ledgerNote = `\n账本任务 ${ledgerTaskId} 已认领 → 执行中(收尾自动回写状态)。`
+              ledgerNote = `${autoRecorded ? '\n已自动记账并认领' : '\n账本任务'} ${ledgerTaskId} → 执行中(收尾自动回写状态)。`
             } catch (err) {
               console.log(`[ledger] 派单挂接失败(不阻塞): ${err instanceof Error ? err.message : String(err)}`)
             }
           }
           const { executeTaskInBackground } = await import('./action-dispatcher.js')
-          executeTaskInBackground(userId, task.id, params.subtasks)
-          const list = params.subtasks.map((st, i) => `  ${i + 1}. ${st.name}（${st.assignee}）`).join('\n')
-          return { content: [{ type: 'text', text: `已创建任务「${params.name}」(${task.id})并派发执行:\n${list}\n有进展会通知 Sir。${ledgerNote}` }], details: {} }
+          executeTaskInBackground(userId, task.id, subtasks)
+          const list = subtasks.map((st, i) => `  ${i + 1}. ${st.name}（${st.assignee}）`).join('\n')
+          return { content: [{ type: 'text', text: `已创建任务「${params.name}」(${task.id})并派发执行:\n${list}\n工作空间: ${taskWorkspace}\n有进展会通知 Sir。${ledgerNote}` }], details: {} }
       },
     }),
 
@@ -858,9 +1060,10 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
     defineTool({
       name: 'send_message',
       label: 'Send Message',
-      description: '给一个还在运行的子任务(小弟)发消息,补充指令或纠正方向。' +
+      description: '给一个还在运行的子任务发消息,补充指令或纠正方向(内置小弟和 Claude Code 终端会话都支持)。' +
         '会先检查子任务状态：已结束(completed/failed/cancelled)的会直接返回失败，消息不会被执行——这时不要对 Sir 说“已发送”，应 create_task 重新派一个子任务。' +
-        '运行中优先即时注入；暂时不在线则进离线收件箱，等小弟下次 check_inbox / 恢复时读。',
+        '内置小弟:即时注入,当前回合就能看到。Claude Code 终端会话:打进它所在的终端,**当前回合结束后**才读到 —— 不是打断;要立刻停得走别的办法。' +
+        '暂时不在线则进离线收件箱，等小弟下次 check_inbox / 恢复时读。',
       parameters: Type.Object({
         subtaskId: Type.String({ description: '运行中子任务的 subtaskId' }),
         message: Type.String({ description: '要传达的内容' }),
@@ -877,20 +1080,48 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
             return { content: [{ type: 'text', text: `未找到子任务 ${params.subtaskId}，消息未发送。` }], details: {} }
           }
           if (['completed', 'failed', 'cancelled'].includes(status)) {
+            // 已结束的 Claude Code 单:终端窗口可能还开着 —— 先试着投进去(它会当成新消息继续处理),
+            // 投不进再告诉 Jarvis 怎么续会话,而不是一口回绝让它新开一单。
+            const { deliverToClaudeSession } = await import('./claude-session-store.js')
+            const deliveredLate = await deliverToClaudeSession(userId, params.subtaskId, params.message)
+            if (deliveredLate) {
+              await bus.record(userId, 'jarvis', params.subtaskId, params.subtaskId, params.message)
+              return {
+                content: [{
+                  type: 'text',
+                  text: `子任务「${name}」已结束(${status}),但它的 Claude Code 终端窗口还开着,消息已投进去。`,
+                }],
+                details: {},
+              }
+            }
             return {
               content: [{
                 type: 'text',
-                text: `子任务「${name}」已结束(${status})，这条消息不会被任何小弟执行。需要继续请在 create_task 里重新派一个子任务，或让 Sir 决定是否重跑；不要对 Sir 说“已发送”。`,
+                text: `子任务「${name}」已结束(${status}),终端也关了,这条消息没人执行。` +
+                  `要接着这件事干:用 create_task 派新子任务,并带上 **resumeSubtaskId="${params.subtaskId}"** 和 **executor="claude-code"** —— 系统会用原会话 --resume 接上上次的上下文,不要新开会话。` +
+                  `不要对 Sir 说"已发送"。`,
               }],
               details: {},
             }
           }
 
           const delivered = await sendToAgent(params.subtaskId, params.message)
+          // Claude Code 终端单不在内存 agent 表里 —— 打进它所在终端,当前回合结束后读到
+          const deliveredExternal = delivered ? false : await sendToExternalSession(params.subtaskId, params.message)
           broadcast('progress', `💬 Jarvis → Agent: ${params.message.slice(0, 40)}`, userId)
           if (delivered) {
             await bus.record(userId, 'jarvis', params.subtaskId, params.subtaskId, params.message)
             return { content: [{ type: 'text', text: `已即时送达小弟 (${params.subtaskId.slice(0, 6)})。` }], details: {} }
+          }
+          if (deliveredExternal) {
+            await bus.record(userId, 'jarvis', params.subtaskId, params.subtaskId, params.message)
+            return {
+              content: [{
+                type: 'text',
+                text: `已打进 Claude Code 终端会话 (${params.subtaskId.slice(0, 6)})。注意:它会在当前回合结束后读到这条,不是立刻打断;如果它正停在确认框上,文字可能落在框里。`,
+              }],
+              details: {},
+            }
           }
 
           await bus.notify(userId, 'jarvis', params.subtaskId, params.subtaskId, params.message)
@@ -1057,5 +1288,26 @@ export function createJarvisTools(userId: string): ToolDefinition[] {
       },
     }),
   ]
+
+  // ── 安全闸:非主人(京ME 群里其他人)只能对话/只读 ──
+  // 工具级硬拦截,不依赖模型自觉;网页登录/内部流程无事件来源,视为 Sir 本人。
+  const OWNER_ONLY_TOOLS = new Set([
+    'add_task', 'sync_xingyun', 'update_ledger_task', 'add_ledger_artifact', 'ledger_todo',
+    'promote_agent', 'update_agent_profile', 'add_mcp_server', 'remove_mcp_server',
+    'render_preview', 'pin_artifact', 'update_artifact',
+    'create_task', 'cancel_task', 'send_message', 'send_jdme', 'send_joydoc',
+    'schedule_task', 'interrupt_agent',
+    'memory',
+  ])
+
+  return tools.map(tool => {
+    if (!OWNER_ONLY_TOOLS.has(tool.name)) return tool
+    return Object.assign({}, tool, {
+      execute: ((...args: Parameters<typeof tool.execute>) => {
+        const denied = ownerOnly(userId, tool.name)
+        return denied ?? tool.execute(...args)
+      }) as typeof tool.execute,
+    })
+  })
 }
 

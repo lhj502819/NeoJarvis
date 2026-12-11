@@ -6,7 +6,8 @@ import { abortTask } from '../../jarvis/action-dispatcher.js'
 import { unsubscribeTaskEverywhere } from '../../a2a/threads.js'
 import { enqueueBackgroundMessage, noopWriter } from '../../jarvis/orchestrator.js'
 import type { TaskOrigin } from '../../jarvis/task-origin.js'
-import { jdmePlain, sendJdMe, createJdMeGroup, sendJdMeGroup, getJdMeOwnerErp, getJdMeOwnerNickname } from './jdsme.js'
+import { jdmePlain, sendJdMe, createJdMeGroup, addJdMeGroupMember, sendJdMeGroup, getJdMeOwnerErp, getJdMeOwnerNickname } from './jdsme.js'
+import { addLedgerTask, bindLedgerTicket, bindLedgerGroup, addLedgerNote } from '../../jarvis/ledger.js'
 import { XingyunClient, type XingyunCard } from './xingyun-client.js'
 import type { EventSink, EventSourceDef, JarvisEvent } from '../types.js'
 import { createHash } from 'node:crypto'
@@ -18,7 +19,8 @@ import { addStage, setOutcome, startTrace } from '../../jarvis/message-trace.js'
  * 车道A:行云卡片 = 现成 Mandate(存在即授权,免评估直 accept)。
  *   轮询迭代工作项 → 新卡片/状态流转 → Trigger(线程 `xingyun:card:<id>`)→
  *   实例配置 approval: 'auto' → 直接以需求卡为授权建任务(think 带 mandate 标注);
- *   'approval' → 进审批队列(PendingApproval),Sir 批准后才建任务,拒绝则记录可审计。
+ *   'approval' → 进审批队列(PendingApproval);Sir 批准只登记到任务账本(不自动派发),
+ *                什么时候开工由 Sir 在账本里点派发;拒绝则记录可审计。
  * 卡片关闭(code=7) → 订阅该卡的任务自动收尾(cancelled,原因=需求卡关闭)。
  *
  * 状态全在文档表:
@@ -33,7 +35,7 @@ const client = new XingyunClient()
 export interface XingyunInstanceConfig {
   enabled: boolean
   sprintId: string
-  /** auto = 需求卡即授权直派;approval = 需 Sir 审批后才派 */
+  /** auto = 需求卡即授权直派;approval = Sir 批准后只入账,派发由账本决定 */
   approval: 'auto' | 'approval'
   pollMin: number
 }
@@ -78,6 +80,10 @@ export interface ApprovalRecord {
   status: 'pending' | 'approved' | 'rejected'
   /** 批准时是否选择拉群(仅 approved 有意义) */
   withGroup?: boolean
+  /** 批准后登记到的账本条目 id(只入账,不立即派发) */
+  ledgerTaskId?: string
+  /** 建群时没能拉进去的成员(通常是创建人不在应用可拉入范围) */
+  invalidMembers?: string[]
   at: number
   decidedAt?: number
   note?: string
@@ -99,8 +105,11 @@ export async function listApprovals(userId: string, status?: ApprovalRecord['sta
   return status ? list.filter(a => a.status === status) : list
 }
 
-/** 批准/驳回。批准 → 以审批记录为授权依据建任务;驳回 → 记录理由可审计。
- *  withGroup 由 Sir 在批准时选择(UI 两个按钮):true 才建京ME 对接群并拉创建人。 */
+/**
+ * 批准/驳回。
+ * 批准 = 登记到任务账本(以及可选建对接群),**不立即派发** —— 什么时候干、派给谁,
+ * 由 Sir 之后在账本里点派发决定。驳回 = 记录理由可审计。
+ */
 export async function decideApproval(
   userId: string,
   approvalId: string,
@@ -111,18 +120,159 @@ export async function decideApproval(
   const rec = await docGet<ApprovalRecord>(userId, 'approval', approvalId)
   if (!rec || rec.status !== 'pending') return rec ?? null
   const withGroup = action === 'approve' && opts?.withGroup === true
+  const card = { cardId: rec.cardId, title: rec.title, url: rec.url, creator: rec.creator, creatorErp: rec.creatorErp }
+  let groupResult: CardGroupResult | null = null
+  let ledgerTaskId: string | undefined
+  if (action === 'approve') {
+    if (withGroup) groupResult = await ensureCardGroup(userId, card)
+    ledgerTaskId = await recordApprovedCard(userId, card, approvalId, groupResult)
+  }
   const decided: ApprovalRecord = {
-    ...rec, status: action === 'approve' ? 'approved' : 'rejected', decidedAt: Date.now(), note,
-    ...(action === 'approve' ? { withGroup } : {}),
+    ...rec,
+    status: action === 'approve' ? 'approved' : 'rejected',
+    decidedAt: Date.now(),
+    note,
+    ...(action === 'approve'
+      ? {
+          withGroup,
+          ...(ledgerTaskId ? { ledgerTaskId } : {}),
+          ...(groupResult?.invalidMembers.length ? { invalidMembers: groupResult.invalidMembers } : {}),
+        }
+      : {}),
   }
   await docPut(userId, 'approval', approvalId, decided)
-  if (action === 'approve') {
-    await dispatchCardTask(userId, {
-      cardId: rec.cardId, title: rec.title, url: rec.url, creator: rec.creator, creatorErp: rec.creatorErp,
-    }, `审批单 ${approvalId}`, { createGroup: withGroup })
-  }
   broadcast('approval_updated', JSON.stringify({ id: approvalId, status: decided.status }), userId, 'event-reply')
+  if (action === 'approve') {
+    const invalid = groupResult?.invalidMembers ?? []
+    const groupText = !withGroup
+      ? ''
+      : groupResult?.group
+        ? (invalid.length ? ';对接群已建,但创建人未能自动入群,需手动拉人' : ';对接群已建并拉入创建人')
+        : ';对接群创建失败,已仅登记账本'
+    broadcast('user_message', JSON.stringify({
+      text: `【行云】需求卡「${rec.title.slice(0, 30)}」已批准并登记到任务账本(未开始执行)${groupText}。可在任务账本里派发。`,
+    }), userId, 'event-reply')
+  }
   return decided
+}
+
+interface CardGroupResult {
+  origin: TaskOrigin
+  groupNote: string
+  invalidMembers: string[]
+  group?: { chatId: string; chatName: string }
+}
+
+/**
+ * 建对接群。createGroup 对「不在应用可拉入范围」的账号会静默忽略(members 传了也不报),
+ * 所以建群后必须单独调 addGroupMember 做一次权威校验/补拉。
+ * 建群失败只降级为不拉群,不阻塞后续登记账本。
+ */
+async function ensureCardGroup(
+  userId: string,
+  card: { cardId: string; title: string; url: string; creator: string; creatorErp?: string },
+): Promise<CardGroupResult> {
+  const fallback: CardGroupResult = {
+    origin: {
+      kind: 'dm', chatId: card.cardId, chatName: `行云卡 ${card.title}`, channel: 'xingyun',
+      ticketKey: `xingyun:${card.cardId}`,
+    },
+    groupNote: '',
+    invalidMembers: [],
+  }
+  try {
+    const creatorErp = String(card.creatorErp ?? '').trim() || await lookupCreatorErp(card.cardId).catch(() => '')
+    if (!creatorErp) throw new Error('卡片没有创建人 ERP,无法拉群')
+    const clipped = card.title.length > 24 ? `${card.title.slice(0, 24)}…` : card.title
+    const groupName = `${clipped} · 行云`
+    const created = await createJdMeGroup({
+      name: groupName,
+      ownerErp: getJdMeOwnerErp(),
+      members: [creatorErp],
+      intro: 'Jarvis 自动创建的对接群',
+      uniqueKey: `xingyun-${card.cardId}`,
+    })
+    if (!created.groupId) throw new Error('建群接口未返回 groupId')
+
+    let invalid: string[] = []
+    let verified = true
+    try {
+      const added = await addJdMeGroupMember(created.groupId, [{ app: 'ee', pin: creatorErp }])
+      invalid = added.invalidMembers.map((m: unknown) => {
+        if (typeof m === 'string') return m
+        const pin = (m as { pin?: unknown } | null)?.pin
+        return typeof pin === 'string' ? pin : JSON.stringify(m)
+      })
+    } catch (err) {
+      verified = false
+      console.error(`[xingyun] 建群后校验创建人失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+
+    await docPut(userId, 'xingyun-group-map', String(created.groupId), { cardId: card.cardId, at: Date.now() }).catch(() => {})
+    const joined = verified && invalid.length === 0
+    if (joined) {
+      await sendJdMeGroup(
+        created.groupId,
+        `@${card.creator} 你好，我是${getJdMeOwnerNickname()}的助手。这条需求已登记到任务账本,开始处理后会在这个群里同步澄清和进展。\n行云卡片：${card.url}`,
+        [{ app: 'ee', pin: creatorErp, nickname: card.creator }],
+      ).catch(err => console.error(`[xingyun] 建群成功但开场消息发送失败: ${err instanceof Error ? err.message : err}`))
+    } else {
+      const reason = verified ? `创建人 ${card.creator}(${creatorErp}) 不在机器人可拉入范围` : '未能确认创建人是否入群'
+      console.warn(`[xingyun] 群 ${created.groupId} 已建,但${reason}`)
+      broadcast('user_message', JSON.stringify({
+        text: `【行云】对接群「${groupName}」已创建,但${reason},请手动把人拉进群。`,
+      }), userId, 'event-reply')
+    }
+
+    const groupNote = joined
+      ? `\n\n【对接群】已建京ME 群「${groupName}」(${created.groupId})并拉入创建人 ${card.creator}(${creatorErp})。`
+      : `\n\n【对接群】已建京ME 群「${groupName}」(${created.groupId}),但创建人 ${card.creator}(${creatorErp}) 未能自动拉入,需手动邀请。`
+    console.log(`[xingyun] 已建对接群: ${groupName} (${created.groupId}) ← 卡片 ${card.cardId}${joined ? '' : ' [创建人未入群]'}`)
+    return {
+      origin: { kind: 'group', chatId: created.groupId, chatName: groupName, channel: 'xingyun', ticketKey: `xingyun:${card.cardId}` },
+      groupNote,
+      invalidMembers: invalid,
+      group: { chatId: created.groupId, chatName: groupName },
+    }
+  } catch (err) {
+    console.error(`[xingyun] 建对接群失败(降级为不拉群): ${err instanceof Error ? err.message : String(err)}`)
+    return fallback
+  }
+}
+
+/** 批准后只入账:卡片信息 + 建群结果挂到账本,状态保持待启动,不触发派发。 */
+async function recordApprovedCard(
+  userId: string,
+  card: { cardId: string; title: string; url: string; creator: string; creatorErp?: string },
+  approvalId: string,
+  groupResult: CardGroupResult | null,
+): Promise<string> {
+  let desc = ''
+  try {
+    const detail = await client.cardDetail(card.cardId)
+    desc = String(detail.desc ?? '').trim().slice(0, 4000)
+  } catch { /* 详情拉不到就只记标题 */ }
+  const ledger = await addLedgerTask(userId, {
+    source: 'xingyun',
+    externalRef: card.cardId,
+    title: card.title,
+    ...(desc ? { description: desc } : {}),
+  })
+  await bindLedgerTicket(userId, ledger.id, {
+    ticketKey: `xingyun:${card.cardId}`,
+    ticket: { kind: 'card', cardCode: card.cardId, cardUrl: card.url, chatName: card.title },
+  }).catch(() => {})
+  if (groupResult?.group) {
+    await bindLedgerGroup(userId, ledger.id, groupResult.group).catch(() => {})
+  }
+  const notes = [`已批准(审批单 ${approvalId}),先登记到账本,等待从账本派发`]
+  if (groupResult?.invalidMembers.length) {
+    notes.push(`创建人 ${card.creator}(${card.creatorErp ?? ''}) 未能自动入群,需手动拉人`)
+  } else if (groupResult?.group && groupResult.groupNote.includes('未能自动拉入')) {
+    notes.push('对接群已建,创建人是否入群未确认')
+  }
+  await addLedgerNote(userId, ledger.id, notes.join(';'), 'sir').catch(() => {})
+  return ledger.id
 }
 
 /** 以需求卡为 Mandate 建任务:走 Jarvis 完整 think(它拆解/派小弟),来源标注行云卡。 */
@@ -138,41 +288,14 @@ async function dispatchCardTask(
     detail = d.desc ? `\n\n【需求描述】\n${d.desc.slice(0, 2000)}` : ''
   } catch { /* 详情拉不到就只给标题 */ }
 
-  // 对接群(与 task-hud 同款)只在 Sir 批准时明确选择"拉群"才建:
-  // 建群会拉真实同事进群,属于对外动作,默认不做。成功后任务来源切到该群 ——
-  // 完成汇报按现有 JDME 同步链路自动回到群里(开场白承诺的"进展同步")。
-  // 建群失败(无凭证/无权限)只降级为不拉群,绝不阻塞派单。
-  let origin: TaskOrigin = {
+  // 对接群:批准并拉群时建(见 ensureCardGroup —— 会额外校验创建人是否真的能拉进来)。
+  // 建群失败只降级为不拉群,不阻塞派单。
+  const groupResult = opts.createGroup ? await ensureCardGroup(userId, card) : null
+  const origin: TaskOrigin = groupResult?.origin ?? {
     kind: 'dm', chatId: card.cardId, chatName: `行云卡 ${card.title}`, channel: 'xingyun',
+    ticketKey: `xingyun:${card.cardId}`,
   }
-  let groupNote = ''
-  if (opts.createGroup) {
-    try {
-      const creatorErp = String(card.creatorErp ?? '').trim() || await lookupCreatorErp(card.cardId).catch(() => '')
-      if (!creatorErp) throw new Error('卡片没有创建人 ERP,无法拉群')
-      const clipped = card.title.length > 24 ? `${card.title.slice(0, 24)}…` : card.title
-      const groupName = `${clipped} · 行云`
-      const created = await createJdMeGroup({
-        name: groupName,
-        ownerErp: getJdMeOwnerErp(),
-        members: [creatorErp],
-        intro: 'Jarvis 自动创建的对接群',
-        uniqueKey: `xingyun-${card.cardId}`,
-      })
-      if (!created.groupId) throw new Error('建群接口未返回 groupId')
-      await sendJdMeGroup(
-        created.groupId,
-        `@${card.creator} 你好，我是${getJdMeOwnerNickname()}的助手，由我来对接你本次的需求。后续澄清和进展都会在这个群里同步。\n行云卡片：${card.url}`,
-        [{ app: 'ee', pin: creatorErp, nickname: card.creator }],
-      ).catch(err => console.error(`[xingyun] 建群成功但开场消息发送失败: ${err instanceof Error ? err.message : err}`))
-      origin = { kind: 'group', chatId: created.groupId, chatName: groupName, channel: 'xingyun' }
-      groupNote = `\n\n【对接群】已建京ME 群「${groupName}」(${created.groupId})并拉入创建人 ${card.creator}(${creatorErp})。完成后的复盘汇报会自动同步到该群。`
-      console.log(`[xingyun] 已建对接群: ${groupName} (${created.groupId}) ← 卡片 ${card.cardId}`)
-      broadcast('user_message', JSON.stringify({ text: `【行云】已为需求卡「${clipped}」创建对接群「${groupName}」,拉入 ${card.creator}。` }), userId, 'event-reply')
-    } catch (err) {
-      console.error(`[xingyun] 建对接群失败(降级为卡片直接派单): ${err instanceof Error ? err.message : err}`)
-    }
-  }
+  const groupNote = groupResult?.groupNote ?? ''
 
   const labeled = `【行云需求卡(已授权:${basis})】\n标题:${card.title}\n链接:${card.url}\n创建人:${card.creator}${detail}${groupNote}\n\n(这是行云上的正式需求,来源即授权依据。请评估后 create_task 派小弟执行,拆解要贴合需求描述;完成后汇报会登记到该需求卡,不在京ME回信。${origin.kind === 'group' ? '任务来源已绑定对接群,复盘会同步回群。' : ''})`
   enqueueBackgroundMessage(userId, labeled, noopWriter, origin)
@@ -328,12 +451,25 @@ export function createXingyunSource(): EventSourceDef {
             }
             // 收尾:seen 里已不在看板的卡片不删(需求可能暂离迭代),仅保留
             await docPut(ownerId, 'xingyun-cursor', 'state', state)
+            // Agent 自动同步:每轮轮询顺手把卡片对账进账本(只增新卡、关闭已关闭的)
+            void import('./xingyun-sync.js')
+              .then(m => m.syncXingyunIteration(ownerId))
+              .then(d => {
+                if (d.added.length || d.closed.length) {
+                  console.log(`[xingyun] 账本自动同步:新增 ${d.added.length} 条,关闭 ${d.closed.length} 条`)
+                }
+              })
+              .catch(err => console.log(`[xingyun] 账本自动同步失败(不阻塞轮询): ${err instanceof Error ? err.message : String(err)}`))
           } catch (err) {
             console.error(`[xingyun] 轮询失败: ${err instanceof Error ? err.message : err}`)
           }
           await new Promise(r => setTimeout(r, cfg.pollMin * 60_000))
         }
-      })()
+      })().catch(err => {
+        // 源启动阶段失败(配置读取/身份解析)不能让整个智能层跟着崩:
+        // 未捕获的 rejection 在 Node 22 会直接退出进程(真实事故:数据层抖动 → fetch failed → 服务重启)。
+        console.error(`[xingyun] 源启动失败: ${err instanceof Error ? err.message : err}`)
+      })
     },
     stop() { stopped = true },
   }
@@ -362,7 +498,7 @@ export async function handleXingyunEvent(ev: JarvisEvent): Promise<void> {
     })
     void rec
     addStage(tid, '进审批队列,等待 Sir 处理', { detail: `审批单 ${rec.id}` })
-    const note = `【待审批】行云需求卡「${card.title}」\n创建人:${rec.creator}\n审批单:${rec.id}(policy ${policyVersion})\n在「运行」页或配置页→事件源处理:批准并拉群(建京ME 对接群拉创建人)/ 仅批准 / 驳回。`
+    const note = `【待审批】行云需求卡「${card.title}」\n创建人:${rec.creator}\n审批单:${rec.id}(policy ${policyVersion})\n在「运行」页或配置页→事件源处理:批准并拉群(建对接群)/ 仅批准 / 驳回。批准只登记到任务账本,不会自动开始执行。`
     broadcast('user_message', JSON.stringify({ text: note }), userId, 'event-reply')
     console.log(`[xingyun] 需求卡进审批队列: ${card.title}(${rec.id})`)
     // 京ME 推给主人(轻提醒);ownerErp 未配置时静默跳过

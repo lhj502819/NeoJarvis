@@ -24,6 +24,19 @@ export interface Task {
   description: string
   status: TaskStatus
   plan?: string
+  // ── 实体模型 v2(docs/entity-model.md):Execution 的归属与现场 ──
+  /** 归属工作项 = 账本条目 id;续单复用同一个 workItemId */
+  workItemId?: string
+  /** 归属票据:jdsme:group:<id> / xingyun:<cardId> / local:web / cron:<id>(永不清除) */
+  ticketKey?: string
+  /** 执行载体 */
+  executor?: 'worker' | 'claude-code'
+  /** 程序分配的任务工作空间(不靠模型生成;派单成功后绑定到任务上) */
+  workdir?: string
+  /** 执行生命周期(与 status 并存,迁移期) */
+  state?: 'starting' | 'running' | 'done' | 'failed' | 'lost' | 'cancelled'
+  /** 会话句柄:worker={kind,sessionFile} / claude-code={kind,claudeSessionId,workspaceId,surfaceId,workdir} */
+  sessionRef?: Record<string, unknown>
   subtasks: SubTask[]
   result?: string
   error?: string

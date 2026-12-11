@@ -117,8 +117,9 @@ export interface JarvisSettings {
   morningReport: { at: string; enabled: boolean }
   promotionWatch: { enabled: boolean; intervalMin: number }
   joydocAuto: { enabled: boolean; threshold: number }
-  /** cmux Claude Code 终端执行器(v0.5):dangerousMode 默认开(无人值守必需),timeoutMin 默认 30 */
-  cmux: { dangerousMode: boolean; timeoutMin: number }
+  /** cmux Claude Code 终端执行器(v0.5):dangerousMode 默认开(无人值守必需)。
+   *  不设执行超时(见 cmux-executor 说明):长任务不再被自动判死,无动静只由 watchdog 提示。 */
+  cmux: { dangerousMode: boolean }
   events: { jdsmeGroups: string[] }
   /** agent 运行时:pi(进程内,默认)| claude(Claude Agent SDK,agent 能力强) */
   runtime: 'pi' | 'claude'
@@ -131,7 +132,7 @@ const DEFAULT_SETTINGS: JarvisSettings = {
   morningReport: { at: '09:00', enabled: true },
   promotionWatch: { enabled: true, intervalMin: 60 },
   joydocAuto: { enabled: true, threshold: 600 },
-  cmux: { dangerousMode: true, timeoutMin: 30 },
+  cmux: { dangerousMode: true },
   events: { jdsmeGroups: [] },
   runtime: 'pi',
 }
@@ -170,7 +171,6 @@ export function getSettings(): JarvisSettings {
       }
       if (user?.cmux) s.cmux = {
         dangerousMode: typeof user.cmux.dangerousMode === 'boolean' ? user.cmux.dangerousMode : s.cmux.dangerousMode,
-        timeoutMin: num(user.cmux.timeoutMin, s.cmux.timeoutMin),
       }
       if (Array.isArray(user?.events?.jdsmeGroups)) s.events.jdsmeGroups = user.events.jdsmeGroups.map(String)
       if (user?.runtime === 'claude' || user?.runtime === 'pi') s.runtime = user.runtime

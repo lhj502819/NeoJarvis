@@ -18,4 +18,6 @@ contextBridge.exposeInMainWorld('jarvis', {
    * 主进程校验后从磁盘读回 UTF-8 字符串。前端 loadArtifactContent 会在 file:// 时优先调它。
    */
   readArtifact: (uri) => ipcRenderer.invoke('artifact:read', uri),
+  /** 打开外部链接/深链(jdme://、timline://、https://)。渲染层点 <a> 走不到系统,统一走这里。 */
+  openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
 })

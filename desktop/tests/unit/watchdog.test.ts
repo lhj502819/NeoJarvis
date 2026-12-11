@@ -61,3 +61,22 @@ describe('evaluateSubtaskRisk', () => {
     expect(s?.kind).toBe('idle')
   })
 })
+
+describe('外部终端会话(claude-code)的判定放宽', () => {
+  const external = { ...healthy, executor: 'claude-code', hasLiveSession: false }
+  const th = { idleMin: 10, maxMin: 30 }
+
+  it('不在内存 bus 里也不算僵尸(没起来由启动自检负责)', () => {
+    expect(evaluateSubtaskRisk({ ...external, startedAt: min(10) }, NOW, th)).toBeNull()
+  })
+
+  it('跑很久不判"超时"(外部会话不套总时长上限)', () => {
+    expect(evaluateSubtaskRisk({ ...external, startedAt: min(180), lastTurnAt: min(1) }, NOW, th)).toBeNull()
+  })
+
+  it('沉默阈值放宽到 30 分钟:20 分钟不报,40 分钟才报', () => {
+    expect(evaluateSubtaskRisk({ ...external, startedAt: min(60), lastTurnAt: min(20) }, NOW, th)).toBeNull()
+    const s = evaluateSubtaskRisk({ ...external, startedAt: min(90), lastTurnAt: min(40) }, NOW, th)
+    expect(s?.kind).toBe('idle')
+  })
+})

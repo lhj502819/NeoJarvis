@@ -391,8 +391,12 @@ export function useChat() {
         case 'user_message': {
           // 事件驱动:京ME 等来源触发的往来,把来件作为用户气泡补进聊天流
           try {
-            const d = JSON.parse(event.content) as { text?: string; origin?: MessageOrigin }
-            if (d?.text) return [...prev, { id: `u-ev-${Date.now()}`, role: 'user', content: d.text, status: 'done' as const, origin: d.origin, ts: Date.now() }]
+            const d = JSON.parse(event.content) as { text?: string; origin?: MessageOrigin; images?: string[] }
+            if (d?.text) return [...prev, {
+              id: `u-ev-${Date.now()}`, role: 'user', content: d.text, status: 'done' as const,
+              origin: d.origin, ts: Date.now(),
+              imageUrls: d.images?.length ? d.images.map(id => `/api/chat-image/${id}`) : undefined,
+            }]
           } catch { /* ignore */ }
           return prev
         }
@@ -519,6 +523,8 @@ export interface SubtaskEvent {
   taskId: string
   agentName: string
   agentType?: 'permanent' | 'adhoc'
+  /** 执行载体:worker=内置小弟;claude-code=外部终端会话(不自动弹右侧监控) */
+  executor?: 'worker' | 'claude-code'
   taskName: string
   status: 'running' | 'done' | 'failed'
   turnCount: number

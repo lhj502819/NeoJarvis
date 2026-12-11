@@ -4,10 +4,12 @@ import { join } from 'node:path'
 import { docGet, docPut } from '../../shared/docs.js'
 import { loadJdMeConfig, JdMeClient, type JdMeConfig } from './jdsme-client.js'
 import { gateJdmeMessage, isGroupAllowed } from './jdsme-filter.js'
+import { extractImageUrls, downloadChatImages } from './jdsme-images.js'
 import { addStage, bumpCounter, setOutcome, startTrace } from '../../jarvis/message-trace.js'
 import { getJdmeInstance } from './registry.js'
 import { listUsers } from '../../auth/users.js'
 import { getSettings } from '../../jarvis/persona.js'
+import { shouldAutoUpload, deriveDocTitle } from './joydoc-auto.js'
 import type { EventSink, EventSourceDef, JarvisEvent } from '../types.js'
 
 /**
@@ -112,7 +114,7 @@ async function loadWhitelist(): Promise<void> {
 }
 
 /** 报文 → JarvisEvent(fastPath:类型过滤 / @检测 / 白名单 / 去重);不合规返回 null */
-function normalize(event: any): JarvisEvent | null {
+async function normalize(event: any): Promise<JarvisEvent | null> {
   if (!client || !config) return null
   const payload = event?.event ?? {}
   if (payload?.eventType !== 'chat_message') return null
@@ -120,6 +122,8 @@ function normalize(event: any): JarvisEvent | null {
   const robotPin = payload.robotPin
   const sender = String(body.sender?.pin ?? '').trim()
   if (!sender || sender === robotPin) return null
+  // 图片藏在富文本 elements 里(纯图片消息 content 为空)——先挖出来,空正文也不再当垃圾丢掉
+  const imageUrls = extractImageUrls(payload)
 
   const groupId = String(body.groupId ?? '').trim()
   const chatType = String(body.chatType ?? '')
@@ -148,14 +152,14 @@ function normalize(event: any): JarvisEvent | null {
     // 运行面板流水:每条消息从 gate 开始留痕(P6)
     const channel = 'jdsme-group' as const
     if (!verdict.pass) {
-      startTrace(ownerId, msgId, { channel, chatName, sender, textPreview: content })
+      startTrace(ownerId, msgId, { channel, chatName, sender, textPreview: content || `[图片 ${imageUrls.length} 张]` })
       addStage(msgId, `gate 过滤:${verdict.reason}`, { mech: 'gate-filter' })
       bumpCounter('jdsme-gate-filtered')
       setOutcome(msgId, 'dropped-gate', { detail: verdict.reason })
       console.log(`[jdsme] gate 过滤: 「${chatName}」${sender} "${String(inner.content ?? '').slice(0, 40)}" — ${verdict.reason}`)
       return null
     }
-    startTrace(ownerId, msgId, { channel, chatName, sender, textPreview: content })
+    startTrace(ownerId, msgId, { channel, chatName, sender, textPreview: content || `[图片 ${imageUrls.length} 张]` })
     addStage(msgId, `收到 · gate ${verdict.strength}`, { detail: verdict.reason, mech: verdict.strength === 'explicit' ? 'gate-explicit' : 'gate-candidates' })
     bumpCounter('jdsme-passed')
     if (verdict.strength === 'inferred') {
@@ -170,12 +174,13 @@ function normalize(event: any): JarvisEvent | null {
   }
 
   const content = stripMention(String(body.body?.content ?? ''), payload)
-  if (!content) return null
+  if (!content && imageUrls.length === 0) return null
   const msgId = String(body.msgId ?? '').trim() || `seq-${event.seq}`
+  const preview = content || `[图片 ${imageUrls.length} 张]`
 
   // 私聊:此处补 trace(dm 无 gate,恒 explicit)
   if (kind === 'dm') {
-    startTrace(ownerId, msgId, { channel: 'jdsme-dm', chatName, sender, textPreview: content })
+    startTrace(ownerId, msgId, { channel: 'jdsme-dm', chatName, sender, textPreview: preview })
     addStage(msgId, '收到 · 私聊直进(不分诊不丢弃)', { mech: 'dm-bypass' })
     bumpCounter('jdsme-passed')
   }
@@ -190,14 +195,16 @@ function normalize(event: any): JarvisEvent | null {
   seen.push(msgId)
   if (seen.length > 200) seen.splice(0, seen.length - 200)
 
-  console.log(`[jdsme] 收到 ${kind === 'group' ? '群' : '私聊'}「${chatName}」${sender}: ${content.slice(0, 80)}`)
+  // 去重通过后才下载图片(重复投递不重复拉取)
+  const images = imageUrls.length ? await downloadChatImages(imageUrls) : undefined
+  console.log(`[jdsme] 收到 ${kind === 'group' ? '群' : '私聊'}「${chatName}」${sender}: ${preview.slice(0, 80)}${images?.length ? ` (+${images.length}img)` : ''}`)
 
   return {
     id: `jdsme-${event.seq}-${msgId}`,
     source: 'jdsme',
     type: 'im_message',
     userId: ownerId,
-    payload: { kind, chatId, chatName, sender, text: content, msgId },
+    payload: { kind, chatId, chatName, sender, text: content || '[图片]', msgId, ...(images?.length ? { images } : {}) },
     raw: event,
     receivedAt: Date.now(),
   }
@@ -227,12 +234,30 @@ export function jdmePlain(text: string, maxLen = 500): string {
 }
 
 /** 京ME 回复 sink:京ME 信道规范 —— 短平快、纯文本、去 markdown 符号 */
+/** 长回复自动转 JoySpace(配置见 settings.joydocAuto);失败退回原文,绝不吞消息。 */
+async function maybeUploadLongReply(text: string, chatName: string): Promise<string> {
+  if (!client) return text
+  const cfg = getSettings().joydocAuto
+  if (!shouldAutoUpload(text, cfg)) return text
+  try {
+    const title = deriveDocTitle(text, chatName)
+    const doc = await client.createJoyDoc({ title, markdown: text })
+    console.log(`[jdsme] 长回复自动上传 JoySpace: ${title} → ${doc.url}`)
+    const lead = jdmePlain(text, 120).replace(/\s+/g, ' ').trim()
+    return `📄 ${title}\n${doc.url}\n\n${lead}${lead.length >= 120 ? '…' : ''}`
+  } catch (err) {
+    console.error(`[jdsme] 长回复自动上传失败,按原文发送: ${err instanceof Error ? err.message : err}`)
+    return text
+  }
+}
+
 export const jdsmeSink: EventSink = {
   id: 'jdsme',
   async reply(_userId: string, ev: JarvisEvent, text: string): Promise<void> {
     if (!client) return
     const payload = ev.payload as { kind: 'group' | 'dm'; chatId: string; chatName: string }
-    const plain = jdmePlain(text)
+    const out = await maybeUploadLongReply(text, payload.chatName)
+    const plain = jdmePlain(out)
     console.log(`[jdsme] 回复 ${payload.kind === 'group' ? '群' : '私聊'}「${payload.chatName}」: ${plain.slice(0, 80)}`)
     if (payload.kind === 'group') await client.sendGroup(payload.chatId, plain)
     else await client.sendPersonal(payload.chatId, plain)
@@ -255,7 +280,8 @@ export async function sendJdMe(
   text: string,
 ): Promise<boolean> {
   if (!client) return false
-  const plain = jdmePlain(text)
+  const out = await maybeUploadLongReply(text, chatId)
+  const plain = jdmePlain(out)
   if (kind === 'group') await client.sendGroup(chatId, plain)
   else await client.sendPersonal(chatId, plain)
   console.log(`[jdsme] 主动发送 → ${kind === 'group' ? '群' : '私聊'}「${chatId}」: ${plain.slice(0, 80)}`)
@@ -288,6 +314,15 @@ export async function createJdMeGroup(input: {
 }): Promise<{ groupId: string; invalidMembers: unknown[] }> {
   if (!client) throw new Error('京ME 事件源未启用(无凭证),无法建群')
   return client.createGroup(input)
+}
+
+/** 往已有群加人(建群后补拉/校验用)。 */
+export async function addJdMeGroupMember(
+  groupId: string,
+  members: Array<{ app: string; pin: string }>,
+): Promise<{ invalidMembers: unknown[] }> {
+  if (!client) throw new Error('京ME 事件源未启用(无凭证),无法拉人')
+  return client.addGroupMember(groupId, members)
 }
 
 /** 往群里发消息(可 @ 人);信道规范同 sendJdMe(纯文本、去 markdown)。 */
@@ -369,7 +404,7 @@ export async function initJdMeSource(): Promise<EventSourceDef | null> {
             }
             for (const event of data.events ?? []) {
               state.cursor = Math.max(state.cursor, Number(event.seq) || 0)
-              const ev = normalize(event)
+              const ev = await normalize(event)
               if (ev) ctx.emit(ev)
             }
             await persistState()
@@ -380,7 +415,10 @@ export async function initJdMeSource(): Promise<EventSourceDef | null> {
             if (stopped) break
           }
         }
-      })()
+      })().catch(err => {
+        // 启动阶段异常不能冒泡成未捕获 rejection(Node 22 直接退出进程)
+        console.error(`[jdsme] 源启动失败: ${err instanceof Error ? err.message : err}`)
+      })
     },
     stop() {
       stopped = true

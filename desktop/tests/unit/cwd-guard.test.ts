@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { sanitizeCwd } from '../../agent/jarvis/cwd-guard.js'
+import { sanitizeCwd, resolveSubtaskCwd } from '../../agent/jarvis/cwd-guard.js'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -39,5 +39,23 @@ describe('sanitizeCwd', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+})
+
+describe('resolveSubtaskCwd', () => {
+  const shared = '/Users/me/.jarvis/workspaces/u1'
+  const ticket = `${shared}/jdsme_group_102`
+
+  it('没给 cwd → 用票据工作空间', () => {
+    expect(resolveSubtaskCwd(undefined, shared, ticket)).toEqual({ cwd: ticket, overridden: true })
+  })
+
+  it('给的是旧共享根目录 → 归一化到票据工作空间', () => {
+    expect(resolveSubtaskCwd(shared, shared, ticket)).toEqual({ cwd: ticket, overridden: true })
+  })
+
+  it('给的是真实仓库 → 原样保留', () => {
+    const repo = '/Users/me/.jarvis/workspaces/u1/one-decision-alarm'
+    expect(resolveSubtaskCwd(repo, shared, ticket)).toEqual({ cwd: repo, overridden: false })
   })
 })

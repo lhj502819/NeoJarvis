@@ -42,6 +42,37 @@ export function getDb(): DatabaseSync {
   // 旧库补列(SQLite 无 ADD COLUMN IF NOT EXISTS,查表结构幂等加)
   const subCols = (db.prepare("PRAGMA table_info(jarvis_subtasks)").all() as Row[]).map(r => r.name)
   if (!subCols.includes('executor')) db.exec('ALTER TABLE jarvis_subtasks ADD COLUMN executor TEXT')
+
+  // ── 实体模型 v2 补列(docs/entity-model.md)──
+  // 一句话:Ticket(票) → WorkItem(=账本条目) → Execution(=本表一行,一个执行者)。
+  // 这里只加键,不改行为;键从今天起就是"消息投递 / 结果回群 / 记忆溯源 / 经验聚合"的唯一依据。
+  const taskCols = (db.prepare('PRAGMA table_info(jarvis_tasks)').all() as Row[]).map(r => r.name)
+  const addTaskCol = (col: string, ddl: string, note: string) => {
+    if (taskCols.includes(col)) return
+    db.exec(`ALTER TABLE jarvis_tasks ADD COLUMN ${ddl}`)
+    // SQLite 的 ALTER 不支持列注释,注释留在代码里(这是唯一可查的地方)
+    console.log(`[store] jarvis_tasks += ${col} — ${note}`)
+  }
+  addTaskCol('work_item_id', 'work_item_id TEXT', '归属工作项:账本条目 id(WorkItem)')
+  addTaskCol('ticket_key', 'ticket_key TEXT', '归属票据:jdsme:group:<id> / jdsme:dm:<erp> / xingyun:<cardId> / local:web / cron:<id>')
+  addTaskCol('executor', 'executor TEXT', '执行载体:worker(内置小弟,进程内) | claude-code(cmux 终端会话)')
+  addTaskCol('session_ref', 'session_ref TEXT', '会话句柄 JSON:worker={kind,sessionFile} / claude-code={kind,claudeSessionId,workspaceId,surfaceId,workdir}')
+  addTaskCol('state', 'state TEXT', '执行生命周期:starting|running|done|failed|lost|cancelled(迁移期与 status 并存)')
+  addTaskCol('workdir', 'workdir TEXT', '程序分配的任务工作空间(派单成功后绑定,不靠模型生成)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_jt_workitem ON jarvis_tasks(work_item_id)')
+  db.exec('CREATE INDEX IF NOT EXISTS idx_jt_ticket ON jarvis_tasks(ticket_key)')
+
+  // 记忆消息:带上归属,才能按票溯源/聚合(文本里不塞 JSON,免得聊天区出现大括号)
+  const msgCols = (db.prepare('PRAGMA table_info(user_jarvis_messages)').all() as Row[]).map(r => r.name)
+  if (!msgCols.includes('ticket_key')) {
+    db.exec('ALTER TABLE user_jarvis_messages ADD COLUMN ticket_key TEXT')
+    console.log('[store] user_jarvis_messages += ticket_key — 这条记忆属于哪个票(永不清除)')
+  }
+  if (!msgCols.includes('meta')) {
+    db.exec('ALTER TABLE user_jarvis_messages ADD COLUMN meta TEXT')
+    console.log('[store] user_jarvis_messages += meta — JSON:taskId/subtaskId/kind/executor')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_ujm_ticket ON user_jarvis_messages(ticket_key)')
   _db = db
   return db
 }
@@ -244,6 +275,13 @@ function mapTask(r: Row, withSubtasks: boolean): Row {
   if (nn(r.plan)) o.plan = r.plan
   if (nn(r.result)) o.result = r.result
   if (nn(r.error)) o.error = r.error
+  // 实体模型 v2:执行归属与现场
+  if (nn(r.work_item_id)) o.workItemId = r.work_item_id
+  if (nn(r.ticket_key)) o.ticketKey = r.ticket_key
+  if (nn(r.executor)) o.executor = r.executor
+  if (nn(r.state)) o.state = r.state
+  if (nn(r.workdir)) o.workdir = r.workdir
+  if (nn(r.session_ref)) o.sessionRef = jparse<Record<string, unknown>>(r.session_ref as string, {})
   return o
 }
 function listSubtasksOf(taskId: string): Row[] {
@@ -284,6 +322,8 @@ function mapTurn(r: Row): Row {
 }
 function mapMessageRow(r: Row): Row {
   const o: Row = { id: Number(r.id), role: r.role, content: r.content, timestamp: Number(r.timestamp) }
+  if (nn(r.ticket_key)) o.ticketKey = r.ticket_key
+  if (nn(r.meta)) o.meta = jparse<Record<string, unknown>>(r.meta as string, {})
   if (nn(r.image_ids)) o.imageIds = jparse<string[]>(r.image_ids as string, [])
   if (nn(r.artifact_id)) {
     const a = getDb().prepare('SELECT id, type, title FROM jarvis_artifacts WHERE id = ?').get(r.artifact_id as string) as Row | undefined
@@ -710,9 +750,18 @@ function hTasksList(userId: string, query: URLSearchParams): Row {
 }
 function hTaskCreate(userId: string, body: Row): Row {
   if (!String(body.name ?? '').trim() || !String(body.description ?? '').trim()) bad('name 与 description 必填')
-  const row: Row = { id: shortId(), user_id: userId, name: body.name, description: body.description, status: 'created', created_at: nowIso(), updated_at: nowIso() }
-  getDb().prepare('INSERT INTO jarvis_tasks (id,user_id,name,description,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)')
-    .run(row.id, row.user_id, row.name, row.description, row.status, row.created_at, row.updated_at)
+  const stateOf = (v: unknown) => (v === 'running' || v === 'done' || v === 'failed' || v === 'lost' || v === 'cancelled' || v === 'starting') ? String(v) : 'starting'
+  const row: Row = {
+    id: shortId(), user_id: userId, name: body.name, description: body.description, status: 'created',
+    // 实体模型 v2:创建时就带上归属,后续所有投递/回群/溯源都靠这两个键
+    work_item_id: body.workItemId ?? null,
+    ticket_key: body.ticketKey ?? null,
+    executor: body.executor ?? null,
+    state: stateOf(body.state),
+    created_at: nowIso(), updated_at: nowIso(),
+  }
+  getDb().prepare('INSERT INTO jarvis_tasks (id,user_id,name,description,status,work_item_id,ticket_key,executor,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run(row.id, row.user_id, row.name, row.description, row.status, row.work_item_id, row.ticket_key, row.executor, row.state, row.created_at, row.updated_at)
   return mapTask(row, true)
 }
 function getTaskRow(userId: string, taskId: string): Row {
@@ -749,9 +798,18 @@ function hTaskUpdate(userId: string, taskId: string, body: Row): Row {
   for (const k of ['status', 'plan', 'result', 'error'] as const) {
     if (body[k] !== null && body[k] !== undefined) next[k] = body[k]
   }
+  // 实体模型 v2 可更新字段(上传 camelCase)
+  for (const [jsKey, col] of [['workItemId', 'work_item_id'], ['ticketKey', 'ticket_key'], ['executor', 'executor'], ['state', 'state'], ['workdir', 'workdir']] as const) {
+    if (body[jsKey] !== null && body[jsKey] !== undefined) next[col] = body[jsKey]
+  }
+  if (body.sessionRef !== null && body.sessionRef !== undefined) {
+    next.session_ref = typeof body.sessionRef === 'string' ? body.sessionRef : JSON.stringify(body.sessionRef)
+  }
   next.updated_at = nowIso()
-  getDb().prepare('UPDATE jarvis_tasks SET status=?, plan=?, result=?, error=?, updated_at=? WHERE id=?')
-    .run(next.status ?? null, next.plan ?? null, next.result ?? null, next.error ?? null, next.updated_at, taskId)
+  getDb().prepare('UPDATE jarvis_tasks SET status=?, plan=?, result=?, error=?, work_item_id=?, ticket_key=?, executor=?, state=?, workdir=?, session_ref=?, updated_at=? WHERE id=?')
+    .run(next.status ?? null, next.plan ?? null, next.result ?? null, next.error ?? null,
+      next.work_item_id ?? null, next.ticket_key ?? null, next.executor ?? null, next.state ?? null, next.workdir ?? null, next.session_ref ?? null,
+      next.updated_at, taskId)
   return mapTask(next, true)
 }
 function hSubtaskCreate(userId: string, taskId: string, body: Row): Row {
@@ -833,8 +891,12 @@ function hConversationAdd(userId: string, body: Row): Row {
   if (role !== 'user' && role !== 'jarvis') bad('role 必须是 user 或 jarvis')
   const s = latestUserSession(userId, true)!
   const imageIds = Array.isArray(body.imageIds) ? JSON.stringify(body.imageIds) : null
-  const info = getDb().prepare('INSERT INTO user_jarvis_messages (session_id, user_id, role, content, timestamp, artifact_id, image_ids) VALUES (?,?,?,?,?,?,?)')
-    .run(s.id, userId, role, String(body.content ?? ''), epoch(), body.artifactId ?? null, imageIds)
+  // 归属:票据 + 派生信息(JSON)。回溯时能按票聚合,也能直接指向执行单
+  const meta = body.meta === null || body.meta === undefined
+    ? null
+    : (typeof body.meta === 'string' ? body.meta : JSON.stringify(body.meta))
+  const info = getDb().prepare('INSERT INTO user_jarvis_messages (session_id, user_id, role, content, timestamp, artifact_id, image_ids, ticket_key, meta) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(s.id, userId, role, String(body.content ?? ''), epoch(), body.artifactId ?? null, imageIds, body.ticketKey ?? null, meta)
   getDb().prepare('UPDATE user_jarvis_sessions SET updated_at = ? WHERE id = ?').run(nowIso(), s.id)
   return { id: Number(info.lastInsertRowid) }
 }
@@ -1217,7 +1279,13 @@ export function dispatch(userId: string, method: string, rawPath: string, body?:
     if (seg.length === 2 && method === 'POST') return ok(hTaskCreate(userId, b))
     if (seg.length === 3 && seg[2] === 'cleanup-stale' && method === 'POST') {
       const db = getDb()
-      db.prepare("UPDATE jarvis_tasks SET status = 'cancelled', error = '进程重启，任务自动取消', updated_at = ? WHERE user_id = ? AND status IN ('executing','planning')").run(nowIso(), userId)
+      // claude-code 执行单是外部进程(cmx 终端),进程重启它还在跑 ——
+      // 不能连父任务一起取消,否则迟到的真回报无处可落。
+      db.prepare(
+        "UPDATE jarvis_tasks SET status = 'cancelled', error = '进程重启，任务自动取消', updated_at = ? " +
+        "WHERE user_id = ? AND status IN ('executing','planning') " +
+        "AND id NOT IN (SELECT task_id FROM jarvis_subtasks WHERE user_id = ? AND status = 'running' AND executor = 'claude-code')",
+      ).run(nowIso(), userId, userId)
       db.prepare("UPDATE jarvis_subtasks SET status = 'cancelled', updated_at = ? WHERE user_id = ? AND status IN ('running','pending') AND (executor IS NULL OR executor != 'claude-code')").run(nowIso(), userId)
       return ok({ ok: true })
     }

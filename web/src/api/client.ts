@@ -90,6 +90,22 @@ export async function deleteJSON<T>(path: string): Promise<T> {
   return res.json()
 }
 
+/**
+ * 打开外部链接/深链(jdme://、timline://、https://)。
+ * Electron 渲染层直接导航到自定义协议会被拦成失败("Failed to open URL"),
+ * 统一交给主进程 shell.openExternal;纯浏览器时退回 window.open。
+ */
+export function openExternalUrl(url: string): void {
+  const bridge = (typeof window !== 'undefined'
+    ? (window as unknown as { jarvis?: { openExternal?: (u: string) => Promise<unknown> } }).jarvis
+    : undefined)
+  if (bridge?.openExternal) {
+    void bridge.openExternal(url).catch(() => { window.open(url, '_blank', 'noopener') })
+    return
+  }
+  window.open(url, '_blank', 'noopener')
+}
+
 export async function fetchArtifact(id: string): Promise<{ type: string; title: string; content?: string; uri?: string; language?: string; version?: number }> {
   // v0.3: server returns EITHER content (legacy row) OR uri (new file-store row).
   // Caller must run loadArtifactContent (api/artifact-content.ts) to get the actual body.

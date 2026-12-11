@@ -203,24 +203,24 @@ function fileToPayload(file: File): Promise<ChatImagePayload | null> {
   })
 }
 
-/** Codex 式顶栏:会话标题 + 状态点;右侧 = 清空 / 监控开关 */
-function ChatTopbar({ mood, onClear, hasMessages, monitorOpen, onToggleMonitor }: {
+/** 顶栏:标题 + 状态点;右侧 = 清空记忆 / 监控开关 */
+function ChatTopbar({ mood, onClear, monitorOpen, onToggleMonitor }: {
   mood: 'thinking' | 'happy' | 'idle'
   onClear?: () => void
-  hasMessages: boolean
   monitorOpen: boolean
   onToggleMonitor?: () => void
 }) {
   return (
     <div className="chat-topbar">
       <div className="chat-topbar-title">
-        <span>{hasMessages ? '对话' : '新对话'}</span>
+        <span>对话</span>
         <span className="chat-status-dot" data-mood={mood} />
       </div>
       <div className="chat-topbar-actions">
-        {hasMessages && onClear && (
-          <button className="chat-topbar-btn" onClick={onClear} title="清空记忆" type="button">
+        {onClear && (
+          <button className="chat-topbar-btn text" onClick={onClear} title="清空记忆:删除对话、任务与执行记录(团队成员、制品库保留)" type="button">
             <TopIcon.eraser />
+            <span>清空记忆</span>
           </button>
         )}
         {onToggleMonitor && (
@@ -320,7 +320,7 @@ export function ChatPanel({ messages, isLoading, onSend, onClear, pinnedArtifact
       {!artifactFullscreen && (
       <div style={{ flex: '1', display: 'flex', flexDirection: 'column', minWidth: 200, borderRight: activeArtifact ? '1px solid var(--border)' : 'none' }}>
         {/* 顶栏 */}
-        <ChatTopbar mood={mood} onClear={handleClear} hasMessages={hasMessages} monitorOpen={!!monitorOpen} onToggleMonitor={onToggleMonitor} />
+        <ChatTopbar mood={mood} onClear={handleClear} monitorOpen={!!monitorOpen} onToggleMonitor={onToggleMonitor} />
 
         {/* Messages */}
         <div

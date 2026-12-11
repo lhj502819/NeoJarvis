@@ -1,7 +1,7 @@
 import { think, addToBuffer } from './brain.js'
 import { saveChatImages } from './conversation.js'
 import { broadcast } from './sse.js'
-import { setCurrentOrigin, type TaskOrigin } from './task-origin.js'
+import { runWithOrigin, type TaskOrigin } from './task-origin.js'
 import { setMessageOrigin } from './message-origin.js'
 import { addStage, bumpCounter, setContext, setOutcome, startTrace } from './message-trace.js'
 import type { ChatImage } from '../shared/types.js'
@@ -112,49 +112,82 @@ export async function enqueueMessage(userId: string, text: string, writer: SSEWr
   }
 }
 
-// ─── 后台事件入队(事件驱动,docs/superagent-design.md §3)───
-// 事件(晨报/京ME 消息)走 Jarvis 的完整 think(),但**绝不打断** Sir 正在进行的对话:
-// idle → 直接开跑;否则排队,等当前思考结束(resetSession)后自动续跑。
-// origin:事件来源聊天(京ME 群/私聊)。开跑时 setCurrentOrigin,think 期间
-// create_task 读它登记任务来源;收尾清空。web 路径不传。
-const pendingBackground = new Map<string, Array<{ text: string; writer: SSEWriter; origin?: TaskOrigin }>>()
+// ─── 后台事件车道(事件驱动,docs/superagent-design.md §3)───
+// 事件(京ME 群/私聊、晨报、定时任务)走 Jarvis 的完整 think()。
+// 车道键 = 来源聊天:同一群/私聊内**串行**(上下文连续,不并发抢话),
+// 不同群/不同信道**并发**(一个群的长思考不再卡住其他群)。
+// 车道不占用 web 会话状态机 —— Sir 的网页对话与事件处理互不打断。
+// origin 走 AsyncLocalStorage 隔离(见 task-origin.runWithOrigin),并发不串台。
+interface LaneItem { text: string; writer: SSEWriter; origin?: TaskOrigin; traceId?: string; images?: ChatImage[] }
+interface BackgroundLane {
+  running: boolean
+  queue: LaneItem[]
+  abortController: AbortController | null
+  promise: Promise<void> | null
+}
+const lanes = new Map<string, Map<string, BackgroundLane>>()
 
-export function enqueueBackgroundMessage(userId: string, text: string, writer: SSEWriter, origin?: TaskOrigin, traceId?: string): void {
-  const session = getSession(userId)
-  if (session.state === 'idle') {
-    if (traceId) addStage(traceId, '队列空 → 立即 think')
-    console.log(`[orchestrator] background flush(now): "${text.slice(0, 40)}"`)
-    startBackgroundThink(userId, session, text, writer, origin, traceId)
+/** 车道键:有来源按 信道:类型:会话id;无来源(晨报/定时)归 default 车道。 */
+export function laneKeyOf(origin?: TaskOrigin): string {
+  return origin ? `${origin.channel ?? 'jdsme'}:${origin.kind}:${origin.chatId}` : 'default'
+}
+
+function getLane(userId: string, key: string): BackgroundLane {
+  let userLanes = lanes.get(userId)
+  if (!userLanes) { userLanes = new Map(); lanes.set(userId, userLanes) }
+  let lane = userLanes.get(key)
+  if (!lane) {
+    lane = { running: false, queue: [], abortController: null, promise: null }
+    userLanes.set(key, lane)
+  }
+  return lane
+}
+
+export function enqueueBackgroundMessage(userId: string, text: string, writer: SSEWriter, origin?: TaskOrigin, traceId?: string, images?: ChatImage[]): void {
+  const key = laneKeyOf(origin)
+  const lane = getLane(userId, key)
+  if (lane.running) {
+    lane.queue.push({ text, writer, origin, traceId, images })
+    if (traceId) addStage(traceId, `排队中(同车道第 ${lane.queue.length} 位,等前一条处理完)`, { mech: 'queue-wait' })
+    console.log(`[orchestrator] lane ${key} queued(${lane.queue.length}): "${text.slice(0, 40)}"${images?.length ? ` +${images.length}img` : ''}`)
     return
   }
-  const q = pendingBackground.get(userId) ?? []
-  q.push({ text, writer, origin })
-  pendingBackground.set(userId, q)
-  if (traceId) addStage(traceId, `排队中(第 ${q.length} 位,等当前对话结束)`, { mech: 'queue-wait' })
-  console.log(`[orchestrator] background queued(${q.length}): "${text.slice(0, 40)}"`)
+  if (traceId) addStage(traceId, '车道空闲 → 立即 think')
+  console.log(`[orchestrator] lane ${key} flush(now): "${text.slice(0, 40)}"${images?.length ? ` +${images.length}img` : ''}`)
+  void drainLane(userId, key, lane, { text, writer, origin, traceId, images })
 }
 
-/** 队列状态(运行面板 /api/queue):pendingBackground 与 think 占用。 */
-export function getQueueStatus(userId: string): { pending: number; thinking: boolean; state: string } {
-  const session = sessions.get(userId)
-  const pending = pendingBackground.get(userId)?.length ?? 0
-  return { pending, thinking: session?.state === 'thinking', state: session?.state ?? 'idle' }
+/** 车道内串行消费:一条处理完再取下一条;不同车道互不等待。 */
+async function drainLane(userId: string, key: string, lane: BackgroundLane, first: LaneItem): Promise<void> {
+  lane.running = true
+  let item: LaneItem | undefined = first
+  while (item) {
+    const ac = new AbortController()
+    lane.abortController = ac
+    lane.promise = runLaneItem(userId, item, ac)
+    try {
+      await lane.promise
+    } catch (err) {
+      console.log(`[orchestrator] lane ${key} item failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      lane.abortController = null
+      lane.promise = null
+    }
+    // resetRuntime 期间车道已被摘除 → 停止续跑(先把残留队列丢掉)
+    const owner = lanes.get(userId)
+    if (!owner || owner.get(key) !== lane) return
+    item = lane.queue.shift()
+  }
+  lane.running = false
+  const owner = lanes.get(userId)
+  if (owner?.get(key) === lane) {
+    owner.delete(key)
+    if (owner.size === 0) lanes.delete(userId)
+  }
 }
 
-/** 该用户是否有后台消息在排队或正在 think(事件路径用于决定何时清 currentOrigin)。 */
-export function hasQueuedOrRunningBackground(userId: string): boolean {
-  const q = pendingBackground.get(userId)
-  if (q && q.length > 0) return true
-  const session = sessions.get(userId)
-  return !!session && session.state === 'thinking'
-}
-
-function startBackgroundThink(userId: string, session: UserSession, text: string, writer: SSEWriter, origin?: TaskOrigin, traceId?: string): void {
-  // 借用 thinking 状态机;writer 是事件侧虚拟 writer,无 /chat 连接语义
-  session.state = 'thinking'
-  session.writers.push(writer)
-  session.liveContent = ''
-
+async function runLaneItem(userId: string, item: LaneItem, ac: AbortController): Promise<void> {
+  const { text, writer, origin, traceId, images } = item
   const emit = (type: string, content: string) => {
     if (!writer.closed) writer.send(type, content)
     // web 聊天实时刷新:事件触发的往来以 source='event-reply' 广播到 /events,
@@ -163,44 +196,60 @@ function startBackgroundThink(userId: string, session: UserSession, text: string
       broadcast(type, content, userId, 'event-reply')
     }
   }
-
   const run = async () => {
-    setCurrentOrigin(origin ?? null)
     try {
-      emit('user_message', JSON.stringify({ text, origin: origin ?? undefined }))  // 让 Sir 在聊天里看到这条京ME来件(origin 供前端渲染京ME图标)
       // 落库 user 消息(事件来源文本,带【来源】标签)→ think()
       // 来源随消息登记落盘:刷新后 /api/conversation 富化,历史气泡仍显示京ME图标
-      const userMsgId = await addToBuffer(userId, 'user', text)
+      // 图片先存(拿 id 挂到消息上,历史能回看),再原样喂给 think(多模态)
+      const imageIds = images?.length ? await saveChatImages(userId, images) : undefined
+      emit('user_message', JSON.stringify({ text, origin: origin ?? undefined, images: imageIds }))  // 让 Sir 在聊天里看到这条京ME来件(origin 供前端渲染京ME图标)
+      const userMsgId = await addToBuffer(userId, 'user', text, undefined, imageIds, {
+        ticketKey: origin?.ticketKey ?? `jdsme:${origin?.kind ?? 'group'}:${origin?.chatId ?? 'unknown'}`,  // 事件来源的票号;车道内一定有 origin
+        meta: traceId ? { traceId, kind: 'event_in' } : { kind: 'event_in' },
+      })
       if (origin) await setMessageOrigin(userId, userMsgId, origin)
       const result = await think(userId, text, (progress) => emit('progress', progress), (delta) => {
-        session.liveContent += delta
         emit('delta', delta)
-      }, undefined, undefined, { onEvent: emit, traceId })
-      session.liveContent = result.response
+      }, ac.signal, images, { onEvent: emit, traceId })
       emit('response', result.response)
       if (result.artifact) emit('artifact', JSON.stringify(result.artifact))
     } catch (err) {
+      if (ac.signal.aborted) return  // 清空记忆/取消:不再产出任何输出
       if (traceId) setOutcome(traceId, 'error', { detail: err instanceof Error ? err.message : String(err) })
       emit('response', `[错误] ${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setCurrentOrigin(null)
       writer.end()
-      session.thinkPromise = null
-      session.state = 'idle'
-      session.writers = session.writers.filter(w => w !== writer)
-      // 队列里还有后台事件 → 稍等一拍续跑(给真正的用户消息让路)
-      const q = pendingBackground.get(userId)
-      if (q && q.length > 0) {
-        const next = q.shift()!
-        setTimeout(() => {
-          const s = sessions.get(userId)
-          if (s && s.state === 'idle') startBackgroundThink(userId, s, next.text, next.writer, next.origin)
-          else enqueueBackgroundMessage(userId, next.text, next.writer, next.origin)
-        }, 500)
-      }
     }
   }
-  session.thinkPromise = run()
+  // 来源放进异步上下文:并发车道下 peekCurrentOrigin() 各看各的,不串台
+  await runWithOrigin(origin ?? null, run)
+}
+
+/** 队列状态(运行面板 /api/queue):所有车道的排队数 + think 占用。 */
+export function getQueueStatus(userId: string): { pending: number; thinking: boolean; state: string } {
+  const session = sessions.get(userId)
+  let pending = 0
+  let laneRunning = false
+  const userLanes = lanes.get(userId)
+  if (userLanes) {
+    for (const lane of userLanes.values()) {
+      pending += lane.queue.length
+      if (lane.running) laneRunning = true
+    }
+  }
+  return { pending, thinking: session?.state === 'thinking' || laneRunning, state: session?.state ?? 'idle' }
+}
+
+/** 该用户是否有后台消息在排队或正在 think(事件路径用于决定何时清 currentOrigin)。 */
+export function hasQueuedOrRunningBackground(userId: string): boolean {
+  const userLanes = lanes.get(userId)
+  if (userLanes) {
+    for (const lane of userLanes.values()) {
+      if (lane.running || lane.queue.length > 0) return true
+    }
+  }
+  const session = sessions.get(userId)
+  return !!session && session.state === 'thinking'
 }
 
 export function handleDisconnect(userId: string, writerId: string) {
@@ -300,7 +349,10 @@ async function executeThink(userId: string, session: UserSession, mergedMessage:
 
   // 先存图拿 id,再落 user 消息并挂上 image_ids(供刷新/历史回看)
   const imageIds = images.length ? await saveChatImages(userId, images) : undefined
-  await addToBuffer(userId, 'user', mergedMessage, undefined, imageIds)
+  await addToBuffer(userId, 'user', mergedMessage, undefined, imageIds, {
+    ticketKey: 'local:web',            // 网页对话的合成票号
+    meta: { kind: 'web_in' },
+  })
 
   const activeWriters = session.writers.filter(w => !w.closed)
 
@@ -385,4 +437,51 @@ function resetSession(session: UserSession) {
   session.thinkPromise = null
   session.writers = []
   session.liveContent = ''
+}
+
+/**
+ * 清空记忆前的运行时复位(/api/memory/reset 调用):
+ * 中断正在跑的 think、丢掉排队中的后台消息、清 buffering 缓冲。
+ *
+ * 必须**等当前 think 落定再删库**,否则删完之后它还会把回复写回去
+ * (brain.think 末尾 addToBuffer),表现就是"清空后刷新消息又冒出来"。
+ * 调用方 await 本函数后再执行删除。
+ */
+export async function resetRuntime(userId: string): Promise<void> {
+  // 车道:先摘除(阻止 drainLane 续跑),中断在跑的那条,并等它落定再删库
+  const userLanes = lanes.get(userId)
+  lanes.delete(userId)
+  const lanePromises: Array<Promise<unknown>> = []
+  if (userLanes) {
+    for (const lane of userLanes.values()) {
+      lane.abortController?.abort()
+      if (lane.promise) lanePromises.push(lane.promise.catch(() => {}))
+      lane.queue = []
+    }
+  }
+  if (lanePromises.length > 0) {
+    await Promise.race([
+      Promise.all(lanePromises),
+      new Promise(r => setTimeout(r, 5_000)),
+    ])
+  }
+
+  const session = sessions.get(userId)
+  if (!session) return
+  if (session.bufferTimer) {
+    clearTimeout(session.bufferTimer)
+    session.bufferTimer = null
+  }
+  if (session.abortController) session.abortController.abort()
+  broadcastToWriters(session.writers, 'interrupted', '记忆已清空,当前思考已取消')
+  endAllWriters(session.writers)
+  const pending = session.thinkPromise
+  resetSession(session)
+  // 给中止的 think 一点时间收尾(--已中止的分支不会再落库),最多等 5 秒
+  if (pending) {
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise(r => setTimeout(r, 5_000)),
+    ])
+  }
 }

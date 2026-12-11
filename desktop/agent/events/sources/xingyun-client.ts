@@ -1,18 +1,25 @@
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { extractChromeCookie } from './xingyun-cookie.js'
 
 /**
  * 行云 JACP 客户端(superagent-v2 P5)—— 从 task-hud 的 xingyun-client.mjs 移植的最小面。
  *
- * 认证:复用 task-hud 的 cookie 文件链(~/.config/task-hud/cookie 等,由 task-hud 同步时写入)。
- * v1 不做 Chrome 钥匙串提取(重依赖且会弹授权);cookie 缺失/失效 → 源停用并给出明确指引:
- * 先在 task-hud 里点一次「同步行云」,或手动把 cookie 放到上述文件。
+ * 认证(从弱到强,前三档零交互):
+ *   1. env JARVIS_XINGYUN_COOKIE
+ *   2. Jarvis 自己的缓存 ~/.jarvis/xingyun-cookie(手动同步时自动刷新)
+ *   3. task-hud 等外部工具写出的 cookie 文件
+ *   4. 最后兜底:直接从本机 Chrome 提取(会弹一次钥匙串授权,选「始终允许」)
+ * 任何一档命中就不再往下试;401 时强制走 4 刷新一次再重试。
  */
 
 const BASE_URL = 'http://xingyun.jd.com/jacp/api/v1'
 
+export const JARVIS_COOKIE_FILE = join(homedir(), '.jarvis', 'xingyun-cookie')
+
 export const DEFAULT_COOKIE_FILES = [
+  JARVIS_COOKIE_FILE,
   join(homedir(), '.config', 'task-hud', 'cookie'),
   join(homedir(), '.config', 'one-decision-deploy', 'cookie'),
   join(homedir(), '.config', 'oxygen-req', 'cookie'),
@@ -72,14 +79,20 @@ export class XingyunClient {
 
   constructor(private readonly cookieFiles: string[] = DEFAULT_COOKIE_FILES) {}
 
-  private async getCookie(): Promise<string> {
-    if (this.cachedCookie) return this.cachedCookie
-    const fromFile = await readFirstCookieFile(this.cookieFiles)
-    if (!fromFile) {
-      throw new Error(`行云 cookie 未找到(在 ${this.cookieFiles[0]})。先在 task-hud 点一次「同步行云」,或手动写入 cookie 文件。`)
+  private async getCookie(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.cachedCookie) return this.cachedCookie
+    const envCookie = String(process.env.JARVIS_XINGYUN_COOKIE ?? '').trim()
+    if (envCookie) return (this.cachedCookie = envCookie)
+    if (!forceRefresh) {
+      const fromFile = await readFirstCookieFile(this.cookieFiles)
+      if (fromFile) return (this.cachedCookie = fromFile)
     }
-    this.cachedCookie = fromFile
-    return fromFile
+    // 兜底/强刷:直接从 Chrome 取(拿不到再退回文件)
+    const fromChrome = await extractChromeCookie({ outputFile: JARVIS_COOKIE_FILE }).catch(() => null)
+    if (fromChrome) return (this.cachedCookie = fromChrome)
+    const fromFile = await readFirstCookieFile(this.cookieFiles)
+    if (fromFile) return (this.cachedCookie = fromFile)
+    throw new Error('行云登录态没拿到:请先在 Chrome 登录行云,再点一次「同步行云」;或用 JARVIS_XINGYUN_COOKIE 指定 cookie。')
   }
 
   private async requestOnce<T>(method: string, path: string, body: unknown, cookie: string): Promise<{ data?: T; authFailed?: boolean }> {
@@ -105,11 +118,25 @@ export class XingyunClient {
     let result = await this.requestOnce<T>(method, path, body, await this.getCookie())
     if (result.authFailed) {
       this.cachedCookie = null
-      // cookie 文件可能被 task-hud 刷新过,重读一次;再失败就明确报错
-      result = await this.requestOnce<T>(method, path, body, await this.getCookie())
-      if (result.authFailed) throw new Error('行云登录态已失效:请先在 task-hud 重新同步行云,更新 cookie 文件')
+      // 强制刷新一次(会尝试 Chrome 提取),再失败才报错
+      result = await this.requestOnce<T>(method, path, body, await this.getCookie(true))
+      if (result.authFailed) throw new Error('行云登录态已失效:请在 Chrome 登录行云后点一次「同步行云」')
     }
     return result.data as T
+  }
+
+  /** 我可见的迭代列表(同步时选迭代用) */
+  async listSprints(spaceId = DEFAULT_SPACE_ID): Promise<Array<{ id: string; name: string; archived: boolean; startDate?: number }>> {
+    const data = await this.request<any>('GET', `/spaces/sprints?spaceId=${Number(spaceId)}&queryType=0`)
+    const sprints = Array.isArray(data) ? data : (data?.list ?? [])
+    return sprints
+      .map((s: any) => ({
+        id: String(s.id),
+        name: String(s.name ?? '').trim(),
+        archived: Boolean(s.archived),
+        startDate: typeof s.startDate === 'number' ? s.startDate : undefined,
+      }))
+      .sort((a: any, b: any) => Number(b.startDate ?? 0) - Number(a.startDate ?? 0))
   }
 
   /** 迭代下全部卡片(boardCardList,未过滤人)——源轮询用:新卡片/状态流转检测 */
@@ -172,7 +199,7 @@ export class XingyunClient {
    * 当前迭代里「我创建 ∨ 我处理/协作 ∨ 我负责」且未完成的卡片。
    * 每日巡检/账本对账的数据源 —— agent 只消费结果,不自己摸行云接口。
    */
-  async fetchCurrentIterationTasks(sprintId: string, spaceId = DEFAULT_SPACE_ID): Promise<Array<{
+  async fetchCurrentIterationTasks(sprintId: string, spaceId = DEFAULT_SPACE_ID, opts: { includeDone?: boolean } = {}): Promise<Array<{
     cardId: string
     title: string
     cardUrl: string
@@ -183,7 +210,8 @@ export class XingyunClient {
   }>> {
     const erp = await this.getCurrentUserErp()
     const cards = await this.listSprintCards(sprintId, spaceId)
-    const mine = cards.filter(c => c.status.code !== 7 && (c.creatorErp === erp || c.people.includes(erp)))
+    // 默认只收未完成卡;includeDone=true 时连「已完成」也收(研发负责人常关心已完成的反馈卡)
+    const mine = cards.filter(c => (opts.includeDone || c.status.code !== 7) && (c.creatorErp === erp || c.people.includes(erp)))
     const out: Array<{ cardId: string; title: string; cardUrl: string; statusDesc: string; description: string; descLink: string; mine: 'created' | 'processed' }> = []
     for (const c of mine) {
       const detail = await this.cardDetail(c.id).catch(() => ({ desc: c.description, descLink: '' }))

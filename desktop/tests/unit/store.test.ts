@@ -301,3 +301,37 @@ describe('skills/mcp prefs(启禁黑名单,toggle 幂等)', () => {
     expect((await rpc<{ disabled: string[] }>('GET', '/api/mcp/prefs')).disabled).toEqual([])
   })
 })
+
+describe('实体模型 v2:归属键(Execution ↔ WorkItem ↔ Ticket)', () => {
+  it('建任务带 workItemId/ticketKey/executor → 读回原样', async () => {
+    const t = await rpc<any>('POST', '/api/tasks', {
+      name: '排查 X', description: 'd', workItemId: 'local:abc123', ticketKey: 'jdsme:group:42', executor: 'claude-code',
+    })
+    expect(t.workItemId).toBe('local:abc123')
+    expect(t.ticketKey).toBe('jdsme:group:42')
+    expect(t.executor).toBe('claude-code')
+    expect(t.state).toBe('starting')
+
+    const detail = await rpc<any>('GET', `/api/task/${t.id}`)
+    expect(detail.task.ticketKey).toBe('jdsme:group:42')
+  })
+
+  it('PATCH 可更新 state / sessionRef(Execution 生命周期与会话句柄)', async () => {
+    const t = await rpc<any>('POST', '/api/tasks', { name: 'y', description: 'd', ticketKey: 'local:web' })
+    await rpc('PATCH', `/api/task/${t.id}`, { state: 'running', sessionRef: { kind: 'worker', sessionFile: '/tmp/s.jsonl' } })
+    const detail = await rpc<any>('GET', `/api/task/${t.id}`)
+    expect(detail.task.state).toBe('running')
+    expect(detail.task.sessionRef).toEqual({ kind: 'worker', sessionFile: '/tmp/s.jsonl' })
+  })
+
+  it('消息带 ticket_key/meta → conversation 读回(按票可溯源)', async () => {
+    await rpc('POST', '/api/conversation/messages', {
+      role: 'user', content: '群里的追问', ticketKey: 'jdsme:group:42',
+      meta: { taskId: 't-1', kind: 'direct_through' },
+    })
+    const turns = await rpc<any[]>('GET', '/api/conversation')
+    const hit = turns.find((x: any) => x.content === '群里的追问')
+    expect(hit?.ticketKey).toBe('jdsme:group:42')
+    expect(hit?.meta).toEqual({ taskId: 't-1', kind: 'direct_through' })
+  })
+})

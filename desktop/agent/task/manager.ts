@@ -34,11 +34,21 @@ async function fetchTaskDetail(userId: string, taskId: string): Promise<TaskDeta
   }
 }
 
-export async function createTask(userId: string, name: string, description: string): Promise<Task> {
-  return serverPost<Task>(userId, '/api/tasks', { name, description })
+export async function createTask(
+  userId: string,
+  name: string,
+  description: string,
+  opts?: { workItemId?: string; ticketKey?: string; executor?: 'worker' | 'claude-code' },
+): Promise<Task> {
+  return serverPost<Task>(userId, '/api/tasks', {
+    name, description,
+    ...(opts?.workItemId ? { workItemId: opts.workItemId } : {}),
+    ...(opts?.ticketKey ? { ticketKey: opts.ticketKey } : {}),
+    ...(opts?.executor ? { executor: opts.executor } : {}),
+  })
 }
 
-export async function updateTask(userId: string, taskId: string, updates: Partial<Pick<Task, 'status' | 'plan' | 'result' | 'error'>>): Promise<Task> {
+export async function updateTask(userId: string, taskId: string, updates: Partial<Pick<Task, 'status' | 'plan' | 'result' | 'error' | 'workItemId' | 'ticketKey' | 'executor' | 'state' | 'sessionRef' | 'workdir'>>): Promise<Task> {
   // Java PATCH overlays only the provided fields and returns the fully-assembled Task
   // (with subtasks), so we return it directly instead of re-fetching.
   return serverPatch<Task>(userId, `/api/task/${encodeURIComponent(taskId)}`, updates)

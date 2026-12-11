@@ -66,13 +66,17 @@ describe('审批队列(P5)', () => {
     expect(a1.status).toBe('pending')
   })
 
-  it('批准 → 记录 approved 并以审批单为授权派工', async () => {
+  it('批准 → 只登记到任务账本,不自动派工', async () => {
     await createApproval(uid, { kind: 'xingyun_card', ...card })
     const decided = await decideApproval(uid, 'ap-c1', 'approve')
     expect(decided?.status).toBe('approved')
-    expect(dispatchCalls).toHaveLength(1)
-    expect(dispatchCalls[0].card.cardId).toBe('c1')
-    expect(dispatchCalls[0].basis).toContain('审批单')
+    expect(decided?.ledgerTaskId).toBe('xingyun:c1')
+    expect(dispatchCalls).toHaveLength(0)
+    const ledgerDoc = [...store.keys()].find(key => key === `${uid}:ledger-task:xingyun:c1`)
+    expect(ledgerDoc).toBeDefined()
+    const ledger = store.get(`${uid}:ledger-task:xingyun:c1`) as { status: string; ticket?: { kind: string } }
+    expect(ledger.status).toBe('todo')
+    expect(ledger.ticket?.kind).toBe('card')
   })
 
   it('驳回 → 记录理由,不派工;再决定无效(已定)', async () => {

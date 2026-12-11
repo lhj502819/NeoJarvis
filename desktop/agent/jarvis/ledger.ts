@@ -54,6 +54,15 @@ export interface LedgerClaim {
   branch?: string
   /** 平台侧执行单 id:jarvis 平台=执行单 task id(Codex 等外部平台留空/自填) */
   jarvisTaskId?: string
+  /** 执行单的子任务 id(Claude Code 会话登记用它做 key) */
+  subtaskId?: string
+  /** 执行现场(Claude Code 认领时补全):仓库 / cmux 终端 UUID / CC 会话 id */
+  repo?: string
+  workspaceRef?: string
+  workspaceId?: string
+  surfaceRef?: string
+  surfaceId?: string
+  claudeSessionId?: string
   startedAt: string
   endedAt?: string
 }
@@ -66,6 +75,12 @@ export interface LedgerArtifact {
   filePath?: string
   description?: string
   createdAt: string
+  /** 文件产物展示信息(原始文件名 / 人类可读大小 / MIME) */
+  fileName?: string
+  size?: string
+  mimeType?: string
+  /** 谁记的:Sir / Jarvis / 外部 agent 名 */
+  actor?: string
 }
 
 export interface LedgerTodo {
@@ -86,9 +101,55 @@ export interface LedgerNote {
   createdAt: string
 }
 
+export interface LedgerTicket {
+  /** 票据类型:群/私聊/行云卡/网页/定时 */
+  kind: 'group' | 'dm' | 'card' | 'web' | 'cron'
+  /** 京ME 群号 / 私聊 ERP / 行云卡 id */
+  chatId?: string
+  chatName?: string
+  /** 行云卡号与卡片链接(有则账本上可直接点开) */
+  cardCode?: string
+  cardUrl?: string
+}
+
+/**
+ * 关联关系(WorkItem 级):把一条账本任务挂到「一个京ME 群 + 一个已有 Claude Code 会话」上。
+ * 长尾维护场景 —— 功能已上线,群里提的修修改改直接投进既有终端,不用每次重开新单。
+ */
+export interface LedgerGroupBinding {
+  chatId: string
+  chatName: string
+  boundAt: string
+}
+
+export interface LedgerSessionBinding {
+  /** Claude Code 会话 id(--resume / 发布消息都靠它) */
+  sessionId: string
+  /** cmux 终端句柄(UUID;短 ref 会随窗口重排) */
+  workspaceRef?: string
+  workspaceId?: string
+  surfaceRef?: string
+  surfaceId?: string
+  /** 会话工作目录(resume 时 --cwd) */
+  workdir?: string
+  /** 终端标题(展示用) */
+  name?: string
+  boundAt: string
+}
+
+export interface LedgerBindings {
+  group?: LedgerGroupBinding
+  session?: LedgerSessionBinding
+}
+
 export interface LedgerTask {
   id: string
   source: LedgerSource
+  /** 归属票据(实体模型 v2):WorkItem 就是账本条目,票据信息挂在它上面 */
+  ticketKey?: string
+  ticket?: LedgerTicket
+  /** 关联:群 + 已有 Claude Code 会话(长尾维护通道) */
+  bindings?: LedgerBindings
   externalRef?: string
   title: string
   description?: string
@@ -126,6 +187,166 @@ export async function listLedgerTasks(userId: string, filter?: { status?: Ledger
   if (filter?.source) tasks = tasks.filter(t => t.source === filter.source)
   if (!filter?.includeClosed) tasks = tasks.filter(t => t.status !== 'done' && t.status !== 'shelved')
   return tasks.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+}
+
+/** 按票据反查工作项(1 Ticket : 1 WorkItem):有新消息时复用同一个工作项,而不是每说一句就新建。 */
+export async function findLedgerByTicketKey(userId: string, ticketKey: string): Promise<LedgerTask | null> {
+  const key = String(ticketKey ?? '').trim()
+  if (!key) return null
+  try {
+    const items = await docList<LedgerTask>(userId, LEDGER_DOC_KIND, '', 500)
+    const hits = items.map(i => i.data).filter(t => t.ticketKey === key || t.id === key)
+    if (hits.length === 0) return null
+    return hits.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]
+  } catch {
+    return null
+  }
+}
+
+/** 把票据信息写到账本条目上(WorkItem = 账本条目;dispatch 时调用)。 */
+export async function bindLedgerTicket(
+  userId: string,
+  ledgerTaskId: string,
+  ticket: { ticketKey?: string; ticket: LedgerTicket },
+): Promise<void> {
+  try {
+    const task = await getLedgerTask(userId, ledgerTaskId)
+    if (!task) return
+    if (ticket.ticketKey) task.ticketKey = ticket.ticketKey
+    task.ticket = { ...(task.ticket ?? {}), ...ticket.ticket }
+    task.updatedAt = now()
+    await putTask(userId, task)
+  } catch (err) {
+    console.log(`[ledger] 票据信息写入失败(不阻塞): ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+/** 按执行单 id 反查账本条目(双向链接:任务详情里要显示"这单属于哪个工作项")。
+ * 认领记录里存了 jarvisTaskId,量级 (几百条) 直接扫即可;返回最近一次认领的那条。
+ */
+export async function findLedgerByJarvisTask(userId: string, jarvisTaskId: string): Promise<LedgerTask | null> {
+  const items = await docList<LedgerTask>(userId, LEDGER_DOC_KIND, '', 500)
+  const hits = items
+    .map(i => i.data)
+    .filter(t => t.claims.some(c => c.jarvisTaskId === jarvisTaskId))
+  if (hits.length === 0) return null
+  return hits.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+}
+
+// ── 关联:群 + 已有 Claude Code 会话 ──
+
+/**
+ * 绑定/解绑工作群。group=null 解绑。
+ * 绑定时若票据键为空,补 `jdsme:group:<chatId>` —— 这样群里没绑会话、走 Jarvis think 时,
+ * create_task 也能按票据复用这条账本条目,而不是每说一句新开一条。
+ */
+export async function bindLedgerGroup(
+  userId: string,
+  taskId: string,
+  group: { chatId: string; chatName?: string } | null,
+): Promise<LedgerTask | null> {
+  const task = await getLedgerTask(userId, taskId)
+  if (!task) return null
+  const bindings: LedgerBindings = { ...(task.bindings ?? {}) }
+  const previousChatId = bindings.group?.chatId
+  if (group) {
+    const chatId = group.chatId.trim()
+    if (!chatId) return task
+    bindings.group = { chatId, chatName: (group.chatName ?? '').trim() || chatId, boundAt: now() }
+    if (!task.ticketKey) task.ticketKey = `jdsme:group:${chatId}`
+  } else {
+    delete bindings.group
+    // 票据键是绑定时补的才清掉;原本就有的来源票据不动
+    if (previousChatId && task.ticketKey === `jdsme:group:${previousChatId}`) delete task.ticketKey
+  }
+  task.bindings = bindings.group || bindings.session ? bindings : undefined
+  await putTask(userId, task)
+  return task
+}
+
+/** 绑定/解绑已有 Claude Code 会话。session=null 解绑(终端本身不动)。 */
+export async function bindLedgerSession(
+  userId: string,
+  taskId: string,
+  session: Omit<LedgerSessionBinding, 'boundAt'> | null,
+): Promise<LedgerTask | null> {
+  const task = await getLedgerTask(userId, taskId)
+  if (!task) return null
+  const bindings: LedgerBindings = { ...(task.bindings ?? {}) }
+  if (session && session.sessionId?.trim()) {
+    bindings.session = { ...session, sessionId: session.sessionId.trim(), boundAt: now() }
+  } else {
+    delete bindings.session
+  }
+  task.bindings = bindings.group || bindings.session ? bindings : undefined
+  await putTask(userId, task)
+  return task
+}
+
+/** 群号反查账本(群消息进来时判断是否绑了会话)。来源就是该群的任务也算已关联。 */
+export async function findLedgerByBoundChat(userId: string, chatId: string): Promise<LedgerTask | null> {
+  const id = String(chatId ?? '').trim()
+  if (!id) return null
+  const tasks = await listLedgerTasks(userId, { includeClosed: true })
+  return tasks.find(t =>
+    t.bindings?.group?.chatId === id
+    || (t.ticket?.kind === 'group' && t.ticket.chatId === id),
+  ) ?? null
+}
+
+/** 改会话绑定的终端句柄(关窗重开后回写)。 */
+export async function patchLedgerSessionTerminal(
+  userId: string,
+  taskId: string,
+  patch: Partial<Pick<LedgerSessionBinding, 'workspaceRef' | 'workspaceId' | 'surfaceRef' | 'surfaceId' | 'workdir' | 'name'>>,
+): Promise<void> {
+  const task = await getLedgerTask(userId, taskId)
+  const current = task?.bindings?.session
+  if (!task || !current) return
+  await bindLedgerSession(userId, taskId, { ...current, ...patch })
+}
+
+/**
+ * 把执行现场绑到账本认领上(Claude Code 认领时调用):工作目录 / 分支 / 仓库 /
+ * cmux workspace+surface / CC 会话 id。账本卡片据此回显目录、分支,并支持跳终端。
+ * 找不到对应认领返回 null(不自动建:认领是派单时挂的,这里只补现场)。
+ */
+export async function bindClaimTerminal(
+  userId: string,
+  jarvisTaskId: string,
+  patch: Partial<Pick<LedgerClaim, 'workdir' | 'branch' | 'repo' | 'subtaskId' | 'workspaceRef' | 'workspaceId' | 'surfaceRef' | 'surfaceId' | 'claudeSessionId'>>,
+): Promise<{ ledgerTaskId: string; claimId: string } | null> {
+  const task = await findLedgerByJarvisTask(userId, jarvisTaskId)
+  if (!task) return null
+  const claim = task.claims.filter(c => c.jarvisTaskId === jarvisTaskId).at(-1)
+  if (!claim) return null
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined && v !== '') (claim as unknown as Record<string, unknown>)[k] = v
+  }
+  if (patch.workdir) task.workdir = patch.workdir
+  if (patch.branch) task.branch = patch.branch
+  task.updatedAt = now()
+  await putTask(userId, task)
+  return { ledgerTaskId: task.id, claimId: claim.claimId }
+}
+
+/** 按 claimId 直接补现场(关窗重开后回写新的 workspace 句柄用)。 */
+export async function patchClaimById(
+  userId: string,
+  ledgerTaskId: string,
+  claimId: string,
+  patch: Partial<Omit<LedgerClaim, 'claimId' | 'startedAt'>>,
+): Promise<LedgerTask | null> {
+  const task = await getLedgerTask(userId, ledgerTaskId)
+  if (!task) return null
+  const claim = task.claims.find(c => c.claimId === claimId)
+  if (!claim) return null
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined && v !== '') (claim as unknown as Record<string, unknown>)[k] = v
+  }
+  task.updatedAt = now()
+  await putTask(userId, task)
+  return task
 }
 
 // ── 记账(add ≠ dispatch:只入账,绝不触发派发)──
@@ -211,6 +432,12 @@ export async function updateLedgerTask(
   if (patch.title) task.title = patch.title
   if (patch.description !== undefined) task.description = patch.description
   await putTask(userId, task)
+  // 卡进入 done → 复盘这张卡名下的执行(水位保证不重复)。
+  if (patch.status === 'done') {
+    void import('./memory-review.js')
+      .then(m => m.enqueueLedgerReview(userId, taskId))
+      .catch(() => {})
+  }
   return task
 }
 
@@ -276,6 +503,17 @@ export async function addLedgerArtifact(userId: string, taskId: string, input: O
   return artifact
 }
 
+/** 删除产物(返回被删的那条,便于调用方顺带清理磁盘文件)。 */
+export async function removeLedgerArtifact(userId: string, taskId: string, artifactId: string): Promise<LedgerArtifact | null> {
+  const task = await getLedgerTask(userId, taskId)
+  if (!task) return null
+  const index = task.artifacts.findIndex(a => a.id === artifactId)
+  if (index < 0) return null
+  const [removed] = task.artifacts.splice(index, 1)
+  await putTask(userId, task)
+  return removed
+}
+
 export async function addLedgerTodo(userId: string, taskId: string, input: { content: string; category?: string; dueDate?: string; idempotencyKey?: string }): Promise<{ todo: LedgerTodo; deduped: boolean }> {
   const task = await getLedgerTask(userId, taskId)
   if (!task) throw new Error(`账本任务 ${taskId} 不存在`)
@@ -327,6 +565,17 @@ export async function addLedgerNote(userId: string, taskId: string, content: str
   task.notes.push({ id: `note-${shortId()}`, content, author, createdAt: now() })
   await putTask(userId, task)
   return task
+}
+
+/** 删除备注(只删 Sir 手写这条;Jarvis 的执行流水仍在 claims/notes 里另有记录)。 */
+export async function removeLedgerNote(userId: string, taskId: string, noteId: string): Promise<boolean> {
+  const task = await getLedgerTask(userId, taskId)
+  if (!task) return false
+  const index = task.notes.findIndex(n => n.id === noteId)
+  if (index < 0) return false
+  task.notes.splice(index, 1)
+  await putTask(userId, task)
+  return true
 }
 
 // ── 上下文卡(think 注入)与看板摘要 ──

@@ -20,3 +20,19 @@ export function sanitizeCwd(cwd: string | undefined | null): string | undefined 
   if (!existsSync(trimmed)) return undefined
   return trimmed
 }
+
+/**
+ * 决定子任务真正的 cwd:
+ *   显式给了真实目录 → 用它;
+ *   没给,或给的是「用户沙盒根」(旧的全局共享目录)→ 用该票据自己的工作空间。
+ * 用户沙盒根不再是合法落点:历史对话/旧任务里带出来的这个路径会被
+ * 归一化到票据空间,避免所有任务继续挤同一个目录。
+ */
+export function resolveSubtaskCwd(
+  explicit: string | undefined,
+  sharedRoot: string,
+  ticketCwd: string,
+): { cwd: string; overridden: boolean } {
+  if (!explicit || explicit === sharedRoot) return { cwd: ticketCwd, overridden: true }
+  return { cwd: explicit, overridden: false }
+}

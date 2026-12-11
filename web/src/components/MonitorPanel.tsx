@@ -8,6 +8,8 @@ interface MonitorItem {
   taskId: string
   agentName: string
   agentType: 'permanent' | 'adhoc'
+  /** claude-code = 外部终端会话(监控面板只展示,细节在终端里) */
+  executor?: 'worker' | 'claude-code'
   taskName: string
   status: 'running' | 'done' | 'failed'
   turnCount: number
@@ -35,6 +37,15 @@ interface RunningTaskInit {
 
 const FADE_MS = 30_000  // done/failed 保留 30s 后淡出
 
+/**
+ * 外部终端执行者(Claude Code)不进右侧监控面板:
+ * 它在自己的终端窗口里跑,面板拿不到回合/工具,只会显示「回合 0」的残影。
+ * 双判据:executor 字段(新事件)+ 名字/recipeId 前缀(旧事件、/api/agents 快照)。
+ */
+function isTerminalExecutor(executor?: string, agentName?: string): boolean {
+  return executor === 'claude-code' || !!agentName?.startsWith('ClaudeCode')
+}
+
 function fmtElapsed(ms: number): string {
   const s = Math.floor(ms / 1000)
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
@@ -53,6 +64,8 @@ export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, sub
       setItems(prev => {
         const next = new Map(prev)
         for (const r of list) {
+          // Claude Code 在外部终端里跑,面板不展示(窗口本身就是监控,卡片也只有 0 回合)
+          if (isTerminalExecutor(r.recipeId, r.name)) continue
           if (next.has(r.subtaskId)) continue  // SSE 已带更新的 turnCount/currentTool,不覆盖
           next.set(r.subtaskId, {
             subtaskId: r.subtaskId, taskId: r.taskId,
@@ -80,6 +93,7 @@ export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, sub
       if (evt.type === 'watchdog') {
         try {
           const p = JSON.parse(evt.content) as { taskId: string; subtaskId: string; agentName: string; taskName: string; reason: string; detail: string }
+          if (isTerminalExecutor(undefined, p.agentName)) continue
           setItems(prev => {
             const next = new Map(prev)
             const existing = next.get(p.subtaskId)
@@ -100,12 +114,14 @@ export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, sub
       if (evt.type !== 'subtask') continue
       const p = parseSubtaskEvent(evt.content)
       if (!p) continue
+      if (isTerminalExecutor(p.executor, p.agentName)) continue   // 外部终端执行者不进面板
       setItems(prev => {
         const next = new Map(prev)
         const existing = next.get(p.subtaskId)
         next.set(p.subtaskId, {
           subtaskId: p.subtaskId, taskId: p.taskId,
           agentName: p.agentName, agentType: p.agentType || 'adhoc',
+          executor: p.executor,
           taskName: p.taskName,
           status: p.status, turnCount: p.turnCount,
           currentTool: p.currentTool,
@@ -192,7 +208,7 @@ export function MonitorPanel({ onOpen, onClose }: { onOpen: (taskId: string, sub
               <div className="mon-row1">
                 <span className="mon-dot"></span>
                 <span className={`mon-type-badge ${item.agentType}`}>
-                  {item.agentType === 'permanent' ? '正式' : '临时'}
+                  {item.executor === 'claude-code' ? '🖥️ 终端' : item.agentType === 'permanent' ? '正式' : '临时'}
                 </span>
                 <span className="mon-name">{item.agentName}</span>
                 <span className="mon-spacer"></span>

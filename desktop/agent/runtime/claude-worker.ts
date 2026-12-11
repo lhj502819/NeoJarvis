@@ -31,6 +31,8 @@ export interface ClaudeWorkerParams {
   agentSkillDir: string | null
   workDir: string
   customTools: ToolDefinition[]
+  /** ticket 接力:上次执行留下的 SDK 会话 id(存在则 resume,记忆完整续接) */
+  resumeSessionId?: string
   context?: {
     signal?: AbortSignal
     onProgress?(p: { text: string; turnCount: number; currentTool?: string; currentAction?: string }): void
@@ -50,8 +52,24 @@ export interface ClaudeWorkerResult {
 
 const MAX_RETRIES = 2
 const RETRY_DELAYS = [3000, 8000]
-const MAX_TURNS_PER_QUERY = 40
+/** 单次 query 的回合上限(env 可调)。调查类任务 40 轮经常不够,默认 200。 */
+const MAX_TURNS_PER_QUERY = (() => {
+  const n = Number(process.env.JARVIS_CLAUDE_MAX_TURNS)
+  return Number.isFinite(n) && n > 0 ? n : 200
+})()
+/** 撞单轮次上限后,自动续跑(接上次会话)的轮数 —— 长任务不因一次预算耗尽而整单失败。 */
+const MAX_CONTINUATIONS = 2
 const MAX_INBOX_REFEEDS = 10
+
+/** 单轮次上限耗尽(不是真错误):外层用 resume 续跑,而不是整单重试/失败。 */
+class MaxTurnsReached extends Error {
+  readonly partial: string
+  constructor(partial: string) {
+    super('claude worker 达到单轮次上限')
+    this.name = 'MaxTurnsReached'
+    this.partial = partial
+  }
+}
 
 function isRetryableError(msg: string): boolean {
   return /timeout|ECONNRESET|ETIMEDOUT|529|overloaded|rate.?limit|503|504/i.test(msg)
@@ -69,7 +87,7 @@ function linkSkills(agentSkillDir: string | null, workDir: string): void {
 }
 
 export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<ClaudeWorkerResult> {
-  const { userId, subtaskId, taskId, agentName, enrichedDescription, systemPrompt, agentSkillDir, workDir, customTools, context } = params
+  const { userId, subtaskId, taskId, agentName, enrichedDescription, systemPrompt, agentSkillDir, workDir, customTools, context, resumeSessionId } = params
 
   // 工具:agent-comms/read_context 等 Pi 定义 → RuntimeTool → SDK MCP server
   const runtimeTools: RuntimeTool[] = customTools.map(d => piToolDefToRuntime(d as any))
@@ -86,9 +104,11 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
       }
     }
   }
-  const sdkServer = runtimeTools.length > 0
+  // 每次 query 都新建 in-process MCP server —— 真实事故:同一个 server 对象跨 query(resume/续跑)
+  // 复用后,MCP 工具调用全部"interrupted before a result"(4 次汇报全丢),而内置工具正常。
+  const createWorkerSdkServer = () => runtimeTools.length > 0
     ? createSdkMcpServer({
-        name: `worker-${subtaskId.slice(0, 8)}`,
+        name: `worker-${subtaskId.slice(0, 8)}-${Date.now().toString(36)}`,
         version: '1.0.0',
         tools: runtimeTools.map(rt => tool(rt.name, rt.description, zodShapes[rt.name] ?? {}, handlers[rt.name])),
       })
@@ -108,6 +128,17 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
     return null
   })
 
+  // SDK 子进程 stderr 尾巴:失败时带进错误信息,避免「claude worker 出错」这种无上下文的报错
+  const stderrTail: string[] = []
+  const captureStderr = (data: string) => {
+    for (const line of String(data ?? '').split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      stderrTail.push(trimmed.slice(0, 500))
+      if (stderrTail.length > 20) stderrTail.shift()
+    }
+  }
+
   const writtenFiles: string[] = []
   let totalTurns = 0
   let tokensInput = 0
@@ -116,12 +147,19 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
   let sessionId = ''
   let lastError = ''
   let retriesUsed = 0
-  const model = process.env.JARVIS_LLM_MODEL || 'sonnet'
+  // 同 runtime/claude:CLI 只认自己的模型名/别名;网关模型 id(DeepSeek-…)会 unrecognized_model
+  const model = process.env.JARVIS_CLAUDE_MODEL || 'sonnet'
+  const childEnv: Record<string, string | undefined> = { ...process.env }
+  delete childEnv.ANTHROPIC_MODEL
+  // 单条 Bash 默认 3 分钟、上限 10 分钟:防止全仓 find/grep 一条卡 4 分钟(实测 246s)
+  childEnv.BASH_DEFAULT_TIMEOUT_MS = childEnv.BASH_DEFAULT_TIMEOUT_MS || '180000'
+  childEnv.BASH_MAX_TIMEOUT_MS = childEnv.BASH_MAX_TIMEOUT_MS || '600000'
 
   const buildOptions = (resumeId?: string, signal?: AbortSignal) => {
     const ac = new AbortController()
     if (signal?.aborted) ac.abort()
     else signal?.addEventListener('abort', () => ac.abort(), { once: true })
+    const sdkServer = createWorkerSdkServer()
     return {
       systemPrompt,
       settingSources: [] as any[],
@@ -131,8 +169,10 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
       maxTurns: MAX_TURNS_PER_QUERY,
       permissionMode: 'bypassPermissions' as const,
       includePartialMessages: false,
+      env: childEnv,
       ...(resumeId ? { resume: resumeId } : {}),
       abortController: ac,
+      stderr: captureStderr,
       ...(getClaudeExecutable() ? { pathToClaudeCodeExecutable: getClaudeExecutable() } : {}),
     }
   }
@@ -142,10 +182,12 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
     let turnResult = ''
     const openCalls = new Map<string, { name: string; args: unknown; startedAt: string }>()
 
+    try {
     for await (const message of query({ prompt, options: buildOptions(resumeId, signal) }) as AsyncIterable<any>) {
       if (message.session_id && !sessionId) sessionId = message.session_id
 
       if (message.type === 'assistant') {
+        totalTurns++
         const content = message.message?.content ?? []
         for (const block of content) {
           if (block.type === 'tool_use') {
@@ -162,7 +204,6 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
             })
           }
           if (block.type === 'text' && block.text) {
-            totalTurns++
             recordTurn(subtaskId, totalTurns, block.text, new Date().toISOString(), new Date().toISOString()).catch(() => {})
             turnResult += block.text
           }
@@ -202,12 +243,75 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
       if (message.type === 'result') {
         if (typeof message.usage?.input_tokens === 'number') tokensInput += message.usage.input_tokens
         if (typeof message.usage?.output_tokens === 'number') tokensOutput += message.usage.output_tokens
-        if (message.is_error) throw new Error(String(message.result ?? 'claude worker 出错'))
+        if (message.is_error) {
+          const detail = String(message.result ?? '').trim()
+          const subtype = String(message.subtype ?? '').trim()
+          if (subtype === 'error_max_turns') {
+            console.warn(`[worker:claude] 单轮次上限耗尽(partial ${turnResult.length} 字),将自动续跑`)
+            throw new MaxTurnsReached(turnResult)
+          }
+          const tail = stderrTail.slice(-3).join(' | ')
+          const parts = ['claude worker 出错']
+          if (subtype) parts.push(`[${subtype}]`)
+          if (detail) parts.push(detail)
+          if (tail) parts.push(`stderr: ${tail}`)
+          const err = new Error(parts.join(' ').slice(0, 800))
+          // 没有错误文本的 is_error 更像子进程崩溃/被杀(OOM)→ 允许重试;有文本(如权限/参数错)不重试
+          // (max_turns 已在上面单独走续跑,不参与 full-restart 重试)
+          ;(err as any).transient = !detail
+          console.error(`[worker:claude] SDK result error: ${JSON.stringify({
+            subtype, is_error: message.is_error, result: detail.slice(0, 200), duration_ms: (message as any).duration_ms,
+          })}`)
+          throw err
+        }
         if (message.result && !turnResult) turnResult = String(message.result)
         continue
       }
     }
+    } catch (err) {
+      // 实测:SDK 撞单轮次上限时直接抛错("Reached maximum number of turns"),不会发 is_error result。
+      // 转成 MaxTurnsReached 让外层 resume 续跑;其它错误原样抛出(参与重试/失败判定)。
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/maximum number of turns|error_max_turns/i.test(msg)) {
+        console.warn(`[worker:claude] 单轮次上限(异常形态,partial ${turnResult.length} 字),将自动续跑`)
+        throw new MaxTurnsReached(turnResult)
+      }
+      throw err
+    }
     return turnResult
+  }
+
+  /** 跑一次任务;撞单轮次上限时自动 resume 续跑(最多 MAX_CONTINUATIONS 次)。 */
+  async function runWithContinuation(prompt: string, resumeId?: string): Promise<string> {
+    let total = ''
+    let nextPrompt = prompt
+    let nextResume = resumeId
+    let resumeFailed = false
+    for (let i = 0; i <= MAX_CONTINUATIONS; i++) {
+      try {
+        total += await runQuery(nextPrompt, nextResume, context?.signal)
+        return total
+      } catch (err) {
+        // ticket 接力的会话失效(过期/被清理)→ 降级为全新会话,不整单失败
+        const msg0 = err instanceof Error ? err.message : String(err)
+        if (!resumeFailed && nextResume && !(err instanceof MaxTurnsReached) && /no conversation|session.*(not found|expired|invalid)|resume/i.test(msg0)) {
+          resumeFailed = true
+          console.warn(`[worker:claude] 续接会话失败,降级为全新会话: ${msg0.slice(0, 160)}`)
+          nextResume = undefined
+          nextPrompt = prompt
+          continue
+        }
+        if (err instanceof MaxTurnsReached && i < MAX_CONTINUATIONS) {
+          console.warn(`[worker:claude] 自动续跑 ${i + 1}/${MAX_CONTINUATIONS}(会话 ${String(sessionId).slice(0, 8)})`)
+          total += err.partial
+          nextPrompt = '继续未完成的工作并尽快收尾:把已完成的结论、关键证据和剩余项整理清楚,通过 message_jarvis 交回;不要再从头重查。'
+          nextResume = sessionId || undefined
+          continue
+        }
+        throw err
+      }
+    }
+    throw new Error(`claude worker 续跑次数用尽(已有进展 ${total.length} 字)${total ? `\n${total.slice(-400)}` : ''}`)
   }
 
   // ── 主循环:首轮 + 收件箱续跑(retry 包在外层) ──
@@ -219,7 +323,7 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
       context?.onProgress?.({ text: `⚠️ API 错误,第 ${attempt} 次重试中...`, turnCount: 0 })
     }
     try {
-      result = await runQuery(enrichedDescription)
+      result = await runWithContinuation(enrichedDescription, resumeSessionId)
       // 回合间收件箱续跑:有跟进就 resume 继续跑(上限防死循环)
       let refeeds = 0
       for (;;) {
@@ -228,7 +332,7 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
         if (refeeds >= MAX_INBOX_REFEEDS) { console.warn(`[worker:claude] 收件箱续跑上限,丢弃 ${late.length} 条`); break }
         refeeds++
         for (const t of late) {
-          result += `\n${await runQuery(t, sessionId, context?.signal)}`
+          result += `\n${await runWithContinuation(t, sessionId)}`
         }
       }
       if (result) break
@@ -236,7 +340,7 @@ export async function runClaudeWorker(params: ClaudeWorkerParams): Promise<Claud
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err)
       lastError = errMsg
-      if (isRetryableError(errMsg) && attempt < MAX_RETRIES) continue
+      if (((err as any)?.transient === true || isRetryableError(errMsg)) && attempt < MAX_RETRIES) continue
       result = result || `[执行错误] ${errMsg}`
       break
     }

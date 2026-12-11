@@ -3,6 +3,8 @@ export interface SubtaskEventPayload {
   taskId: string
   agentName: string
   agentType: 'permanent' | 'adhoc'
+  /** 执行载体:worker=内置小弟(进程内);claude-code=外部终端会话 */
+  executor?: 'worker' | 'claude-code'
   taskName: string
   status: 'running' | 'done' | 'failed'
   turnCount: number
@@ -17,6 +19,7 @@ export function buildSubtaskEvent(input: {
   taskId: string
   agentName: string
   agentType?: 'permanent' | 'adhoc'
+  executor?: 'worker' | 'claude-code'
   taskName: string
   status: 'running' | 'done' | 'failed'
   turnCount: number
@@ -30,6 +33,7 @@ export function buildSubtaskEvent(input: {
     taskId: input.taskId,
     agentName: input.agentName,
     agentType: input.agentType || 'adhoc',
+    ...(input.executor ? { executor: input.executor } : {}),
     taskName: input.taskName,
     status: input.status,
     turnCount: input.turnCount,

@@ -19,7 +19,7 @@ import type { RuntimeTool, RuntimeTurnOpts, RuntimeTurnResult, RuntimeToolCall }
  * - 自定义工具:RuntimeTool[] → createSdkMcpServer(JSON Schema → Zod 子集转换)
  *   —— SDK 内部完成 tool_use/tool_result 往返,我们从消息流采集轨迹
  * - 事件映射:stream_event(content_block_delta) → thinking_delta / delta;
- *   assistant(tool_use) → tool_start;user(tool_result) → tool_end
+ *   assistant(tool_use) → tool_use;user(tool_result) → tool_done
  * - 终点:result 消息(subtype success / is_error)携带最终文本
  * - 隔离:settingSources=[] 不读用户 ~/.claude 配置;凭证走 env(网关同源)
  * - v1 限制:images 忽略(Claude SDK 图片入参结构不同,需要时单独接)
@@ -100,7 +100,12 @@ export async function claudeRunTurn(
     else opts.signal.addEventListener('abort', () => abortController.abort(), { once: true })
   }
 
-  const model = process.env.JARVIS_LLM_MODEL || 'sonnet'
+  // Claude CLI 只认它自己的模型名/别名。JARVIS_LLM_MODEL 是网关模型 id(如 DeepSeek-V4.1-…),
+  // 传给 CLI 会 unrecognized_model;默认走 'sonnet' 别名,由 ANTHROPIC_DEFAULT_SONNET_MODEL 映射。
+  const model = process.env.JARVIS_CLAUDE_MODEL || 'sonnet'
+  // 继承来的 ANTHROPIC_MODEL(网关模型名)会覆盖 model 别名解析 —— 子进程里去掉它。
+  const childEnv: Record<string, string | undefined> = { ...process.env }
+  delete childEnv.ANTHROPIC_MODEL
   if (opts.images?.length) {
     console.log(`[runtime:claude] 忽略 ${opts.images.length} 张图片(Claude 运行时图片入参待接)`)
   }
@@ -113,10 +118,18 @@ export async function claudeRunTurn(
       model,
       cwd: opts.cwd,
       ...(sdkServer ? { mcpServers: { 'jarvis-tools': sdkServer } } : {}),
-      maxTurns: 40,
+      maxTurns: (() => {
+        const n = Number(process.env.JARVIS_CLAUDE_MAX_TURNS)
+        return Number.isFinite(n) && n > 0 ? n : 200
+      })(),
       permissionMode: 'bypassPermissions',
+      // 岗位纪律(与 Pi 路径 excludeTools 对齐):Jarvis 是管理者,执行类内置工具收走。
+      // 真实事故:claude 运行时此前没限制,Bash 可用 → Jarvis 自己跑 find/grep 扫大目录,
+      // 单次回复 58~166 秒;要动手只能 create_task。保留 Read/Grep/Glob 做只读确认。
+      disallowedTools: ['Bash', 'Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'BashOutput', 'KillBash'],
       includePartialMessages: true,        // stream_event(thinking/text delta)
       abortController,
+      env: childEnv,
       ...(getClaudeExecutable() ? { pathToClaudeCodeExecutable: getClaudeExecutable() } : {}),
     },
   })
@@ -131,7 +144,7 @@ export async function claudeRunTurn(
       const ev = message.event ?? {}
       if (ev.type === 'content_block_delta') {
         const d = ev.delta ?? {}
-        if (d.type === 'thinking_delta' && d.thinking) opts.onEvent?.('thinking_delta', d.thinking)
+        if (d.type === 'thinking_delta' && d.thinking) opts.onEvent?.('thought_delta', d.thinking)
         if (d.type === 'text_delta' && d.text) {
           opts.onDelta?.(d.text)
           opts.onEvent?.('delta', d.text)
@@ -144,7 +157,7 @@ export async function claudeRunTurn(
         if (block.type === 'tool_use') {
           openCalls.set(block.id, block.name)
           toolCalls.push({ toolName: block.name, args: block.input })
-          opts.onEvent?.('tool_start', JSON.stringify({ name: block.name, args: JSON.stringify(block.input ?? {}).slice(0, 600) }))
+          opts.onEvent?.('tool_use', JSON.stringify({ name: block.name, args: JSON.stringify(block.input ?? {}).slice(0, 600) }))
         }
       }
       continue
@@ -157,7 +170,7 @@ export async function claudeRunTurn(
           const err = !!block.is_error
           const call = toolCalls.find(c => c.toolName === name && c.isError === undefined)
           if (call) call.isError = err
-          opts.onEvent?.('tool_end', JSON.stringify({ name, isError: err }))
+          opts.onEvent?.('tool_done', JSON.stringify({ name, isError: err }))
         }
       }
       continue

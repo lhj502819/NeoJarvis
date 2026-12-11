@@ -209,6 +209,35 @@ export class JdMeClient {
     return data
   }
 
+  /**
+   * 往已有群加人。createGroup 的 members 对「不在应用可拉入范围」的账号会静默忽略
+   * (invalidMembers 还是空的),所以建群后要单独调这个接口做一次权威校验/补拉。
+   */
+  async addGroupMember(groupId: string, members: Array<{ app: string; pin: string }>): Promise<{ invalidMembers: unknown[] }> {
+    if (!groupId) throw new Error('群号不能为空')
+    const groupBot = this.config.groupBot ?? this.config.bot
+    const payload = {
+      appId: groupBot.appKey,
+      erp: this.config.ownerErp,
+      tenantId: String(groupBot.tenantId || this.config.bot.tenantId),
+      robotId: String(groupBot.robotId),
+      requestId: `jarvis-addmember-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      dateTime: Date.now(),
+      params: { groupId, members },
+    }
+    const token = await this.getTeamToken(false, groupBot)
+    const data = await this.requestJson(`${groupBot.apiBase.replace(/\/$/, '')}/open-api/suite/v1/timline/addGroupMember`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: payload,
+    })
+    if (Number(data?.code) !== 0) {
+      const message = data?.msg || JSON.stringify(data).slice(0, 200)
+      throw new Error(`拉人进群失败:${message}${Number.isFinite(Number(data?.code)) ? ` · code ${data.code}` : ''}`)
+    }
+    return { invalidMembers: Array.isArray(data?.data?.invalidMembers) ? data.data.invalidMembers : [] }
+  }
+
   sendGroup(groupId: string, content: string, atUsers: Array<{ app: string; pin: string; nickname?: string }> = []) {
     return this.sendRobotMessage({ groupId, content, atUsers })
   }

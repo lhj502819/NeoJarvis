@@ -150,9 +150,19 @@ function SubtaskLane({
 
 export function TaskDetail({ taskId, onBack }: { taskId: string; onBack: () => void }) {
   const [detail, setDetail] = useState<TaskDetailData | null>(null)
+  const [ledger, setLedger] = useState<{ id: string; title: string; status: string } | null>(null)
   const [loading, setLoading] = useState(true)
   const [preview, setPreview] = useState<Artifact | null>(null)
   const timerRef = useRef<number | null>(null)
+
+  // 账本归属(双向链接):这单属于哪个工作项
+  useEffect(() => {
+    let cancelled = false
+    fetchJSON<{ task: { id: string; title: string; status: string } | null }>(`/api/ledger/by-task/${taskId}`)
+      .then(r => { if (!cancelled) setLedger(r.task) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [taskId])
 
   useEffect(() => {
     let cancelled = false
@@ -222,6 +232,11 @@ export function TaskDetail({ taskId, onBack }: { taskId: string; onBack: () => v
         <span className={`dash-badge dash-badge-${task.status}`}>{task.status}</span>
       </div>
       <div className="dash-task-id-mono dash-detail-id">{task.id} · 创建 {task.createdAt.slice(5, 16).replace('T', ' ')}</div>
+      {ledger && (
+        <div className="dash-task-id-mono dash-detail-id">
+          账本:{ledger.title} <span style={{ opacity: 0.6 }}>({ledger.status} · {ledger.id})</span>
+        </div>
+      )}
 
       <div className="dash-detail-stats">
         <div className="dash-detail-stat"><b>{fmtDuration(task.createdAt, ['completed', 'failed', 'cancelled'].includes(task.status) ? task.updatedAt : undefined)}</b><span>总耗时</span></div>

@@ -7,7 +7,6 @@ import { onMessageHandled } from './state.js'
 import { debug, withBrainLock, rawLlmCall, llmCall } from './llm.js'
 import { addToBuffer, saveArtifact } from './conversation.js'
 import { parseAction } from './action-dispatcher.js'
-import { getUserWorkspace } from '../shared/user-workspace.js'
 import { getPinnedArtifactId } from './orchestrator.js'
 import { getArtifactContent } from '../shared/artifact-content.js'
 import type { ChatImage } from '../shared/types.js'
@@ -21,6 +20,8 @@ import { setMessageOrigin } from './message-origin.js'
 import { serverGet } from '../shared/server-client.js'
 import { redactSecrets } from '../shared/redact.js'
 import { taskCard, messageStub, skillCatalogLines } from './context-resources.js'
+import { ledgerSummarySection, listLedgerTasks } from './ledger.js'
+import { recallForCwd } from './memory-store.js'
 import { addStage, setContext, setOutcome } from './message-trace.js'
 
 export { parseAction } from './action-dispatcher.js'
@@ -79,6 +80,10 @@ export async function think(userId: string, userMessage: string, onProgress?: (t
     : '暂无进行中的任务'
   if (signal?.aborted) throw new Error('aborted')
 
+  // 任务账本摘要(P1):行云/本地/京ME 统一账本的活动任务卡。
+  // Sir 口头任务有了"先记账"着落点;记账 ≠ 派发,派发仍走 create_task/看板 ⚡。
+  const ledgerSection = await ledgerSummarySection(userId)
+
   const recipes = await listRecipes(userId)
   const teamInfo = recipes.map(r => `- ${r.name} (id: ${r.id}): ${r.description}`).join('\n')
 
@@ -95,8 +100,13 @@ export async function think(userId: string, userMessage: string, onProgress?: (t
   const availableSkills = await listSkillsForUser(userId)
   const enabledSkillLines = skillCatalogLines(availableSkills)
 
-  // 长期记忆:自建规划中(EverOS 依赖已摘除," memoriesSection" 注入点保留在这条注释之后)
-  const memoriesSection = ''
+  // 长期记忆:全局规则 + 当前在办账本工作目录命中的仓库记忆。
+  const ledgerMemoryCwds = await listLedgerTasks(userId)
+    .then(list => [...new Set(list
+      .map(l => l.workdir || [...l.claims].reverse().find(c => c.workdir)?.workdir)
+      .filter((c): c is string => !!c))])
+    .catch(() => [] as string[])
+  const memoriesSection = await recallForCwd(userId, ledgerMemoryCwds).catch(() => '')
 
   // 对话上下文卡片化(P1):最近 8 条全文,更早的降级为 stub 指针 —— 老对话不再被
   // "只保留最近 N 轮"截断丢弃,模型可沿 message/<id> 按需读回(read_context)。
@@ -172,17 +182,17 @@ export async function think(userId: string, userMessage: string, onProgress?: (t
   const runtimeEnv = `## 运行环境(代码注入,可信)
 当前系统用户名: ${userInfo().username}
 HOME 目录: ${homedir()}
-小弟默认工作区(临时产物落这): ${getUserWorkspace(userId)}
 ${ownerLine}
 **cwd 字段填写规则(严格):**
-- 只填**你确认存在**的绝对路径——最近对话里 Sir 明确说过的、或以上 HOME 目录下你亲眼见过的
-- **不要凭想象编用户名或路径**——尤其别自己"简写"HOME 里的用户名
-- 没把握就**留空**(小弟会去用户工作区跑,永远安全)`
+- **默认留空** —— 每个任务的工作空间由系统分配,派单成功后会把路径返回给你并绑定到任务上
+- 只有 Sir 明确指向某个真实仓库时,才填那个仓库的路径
+- **不要凭想象编路径**;历史对话里出现过的 \`~/.jarvis/workspaces/...\` 目录不要再当 cwd`
 
   const contextualPrompt = `${runtimeEnv}
 ${authoritySection}
 ${pinnedContext}## 进行中的任务
 ${taskContext}
+${ledgerSection}
 
 ## 可用团队成员
 ${teamInfo || '暂无团队成员'}
@@ -233,11 +243,18 @@ ${userMessage}`
   const llmResponse = await llmCall(userId, contextualPrompt, onDelta, ac, images, toolTraces, { onEvent })
   console.log(`[perf] llmCall: ${Date.now() - t2}ms`)
   console.log(`[perf] total think(): ${Date.now() - t0}ms`)
+  // 已被中止(清空记忆 / 收到新消息重想):不再产出任何落库副作用,
+  // 否则清空之后这条迟到的回复又会把对话写回去。
+  if (signal?.aborted) throw new Error('aborted')
 
   const finalResponse = llmResponse
   const artifact = consumeArtifact(userId)
   const artifactId = artifact ? await saveArtifact(userId, artifact) : undefined
-  const messageId = await addToBuffer(userId, 'jarvis', finalResponse, artifactId)
+  const origin = peekCurrentOrigin()
+  const messageId = await addToBuffer(userId, 'jarvis', finalResponse, artifactId, undefined, {
+    ticketKey: origin?.ticketKey ?? 'local:web',
+    meta: { kind: 'reply' },
+  })
   // 事件路径(background think)期间 currentOrigin 非空:这条回复同步送回了京ME聊天,
   // 挂上来源标记,前端在回复气泡上渲染京ME图标;web 路径 currentOrigin 为 null,不标。
   const replyOrigin = peekCurrentOrigin()

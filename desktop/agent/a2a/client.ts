@@ -1,4 +1,6 @@
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, loadSkillsFromDir, type ToolDefinition, type AgentSession, type Skill } from '@earendil-works/pi-coding-agent'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { getModelRuntime, getJarvisModel } from '../shared/pi-models.js'
 import { getPeerAgents } from './registry.js'
 import { getRecipe } from '../team/registry.js'
@@ -7,7 +9,7 @@ import { upsertAdhocAgent } from './adhoc.js'
 import { setSubtaskStarted, recordTurn, finalizeSubtaskMeta } from '../task/manager.js'
 import { bus } from './bus.js'
 import { buildUserEnv } from '../shared/user-env.js'
-import { getUserWorkspace } from '../shared/user-workspace.js'
+import { getTicketWorkspace } from '../shared/user-workspace.js'
 import { buildUserMcpServers } from '../shared/user-mcp.js'
 import { getRuntimeId } from '../shared/agent-runtime.js'
 import { runClaudeWorker } from '../runtime/claude-worker.js'
@@ -15,6 +17,8 @@ import { createAgentCommsTools } from './agent-comms.js'
 import { getSubtaskHistoryForPrompt } from './subtask-history-context.js'
 import { getDisabledSkills } from '../jarvis/skill-prefs.js'
 import { DEFAULT_AGENT_NAME, isAgentRelevant, materializeAgentSkill, renderWorkerConstraints } from '../jarvis/agent-profile.js'
+import { getTaskOrigin } from '../jarvis/task-origin.js'
+import { findTicketRun, recordTicketRun } from '../jarvis/ticket-context.js'
 import {
   recordToolTrace,
   flattenResultText,
@@ -39,6 +43,12 @@ export interface DispatchContext {
   cwd?: string
   signal?: AbortSignal
   resumeSubtaskId?: string
+  /** 票据身份(行云卡 / 京ME 群/私聊):同 ticket 自动接上次执行现场 */
+  ticketKey?: string
+  /** 续跑:上次执行的 Pi 会话文件(有就 open,没有就新建) */
+  resumeSessionFile?: string
+  /** 会话落盘后回调(调用方把路径写进 Execution.session_ref,供下次续跑) */
+  onSessionFile?: (file: string) => void
   skills?: string[]
   onProgress?: (progress: { text: string; turnCount: number; currentTool?: string; currentAction?: string }) => void
 }
@@ -197,8 +207,11 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
   const builtinTools = (recipe?.tools || ['Read', 'Bash', 'Glob', 'Grep', 'WebSearch', 'WebFetch'])
     .map(t => toolNameMap[t] || t.toLowerCase())
   const recordedCwd = (recipe?.context?.cwd as string) || context?.cwd || ''
-  const workDir = recordedCwd || getUserWorkspace(userId)
   const domain = context?.domain || ''
+  // 票据身份先算:没有显式 cwd 时,一个 ticket 一个独立工作空间(不再所有任务挤用户沙盒根)。
+  const ticketKey = context?.ticketKey
+    ?? (context?.taskId ? (await getTaskOrigin(userId, context.taskId).catch(() => null))?.ticketKey : undefined)
+  const workDir = recordedCwd || getTicketWorkspace(userId, ticketKey)
 
   let enrichedDescription = taskDescription
 
@@ -215,10 +228,22 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
   const subtaskId = context?.subtaskId || `anon-${Date.now()}`
   const taskId = context?.taskId || 'unknown'
 
-  // 历史注入(替代 SDK resume 黑盒)
-  const reuseSubtaskId = context?.resumeSubtaskId
+  // ── 上下文接力(用户诉求:同一个 ticket 的上下文不能断) ──
+  // 优先级:显式 resumeSubtaskId > ticket 绑定(确定性) > assignee/关键词启发式(兜底)
+  let reuseSubtaskId = context?.resumeSubtaskId
+  let resumeSessionId: string | undefined
+  if (!reuseSubtaskId && ticketKey) {
+    const run = await findTicketRun(userId, ticketKey).catch(() => null)
+    if (run) {
+      reuseSubtaskId = run.subtaskId
+      if (run.runtime === 'claude' && run.sessionId) resumeSessionId = run.sessionId
+      console.log(`[dispatch] ticket 接力: ${ticketKey} → subtask=${run.subtaskId.slice(0, 8)}${resumeSessionId ? ' + resume 会话' : '(历史注入)'}`)
+    }
+  }
+  reuseSubtaskId = reuseSubtaskId
     ?? await findLastSubtaskForReuse(userId, recipeId, domain, taskDescription).catch(() => undefined)
-  if (reuseSubtaskId && reuseSubtaskId !== subtaskId) {
+  // resume 会话已带完整记忆时不重复注入压缩历史;否则(含 Pi 运行时)走历史注入
+  if (reuseSubtaskId && reuseSubtaskId !== subtaskId && !resumeSessionId) {
     const history = await getSubtaskHistoryForPrompt(userId, reuseSubtaskId).catch(() => '')
     if (history) {
       // 上次的工作现场提示:小弟常在用户工作区自建目录(如 prd-xxx-0212/仓库)。
@@ -227,7 +252,8 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
       enrichedDescription += `\n\n${history}`
       enrichedDescription += `\n\n【接续提醒】上次任务的工作目录很可能还在用户工作区下(见上面记忆里的 mkdir/git clone 路径)。` +
         `开工先 ls 确认它是否还在:在,直接进那个目录接着干(代码/分支/改动都还在);不在,再重新 clone。不要默认重新 clone。`
-      debug('history injected from subtask', reuseSubtaskId.slice(0, 8), `(${history.length} chars)`)
+      // 历史注入改成常规日志(以前只在 JARVIS_DEBUG=1 时可见,无法事后核对上下文是否衔接)
+      console.log(`[dispatch] 历史注入: subtask=${reuseSubtaskId.slice(0, 8)} (${history.length} 字),接续上次执行现场`)
     }
   }
 
@@ -268,6 +294,18 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
   const systemPrompt = baseSystemPrompt
     + (relevant ? `\n\n${renderWorkerConstraints(DEFAULT_AGENT_NAME)}` : '')
     + talkLikeHuman
+    + `
+
+## 执行效率(硬约束,别把时间耗在重复扫仓库上)
+- **检索代码必须先用 semble(MCP 搜索工具,名字含 "semble")**:它是代理入口——第一次不传 tool 拿到该 server 的工具清单,然后 tool="search"、arguments={"query":"...","repo":"<你要查的仓库绝对路径>"}(repo 必传当前 clone 的仓库根目录)。semble 能直接给出文件路径+行号,拿到后再 Read 精读;不要一上来就全仓 grep。
+- 只有在 semble 不可用/索引失败/查不到时,才退回 rg / git grep 的文本搜索(仍然限定目录和 --include)。
+- 一次回合里并行发多个独立命令,别一条一条串行等。
+- 搜索一律先限定范围:用 rg(优先)或 git grep,带 --include/-l/-g 缩小到目录+文件类型;禁止对整仓、整工作区做无范围的 find 或递归 grep(真实事故:两分钟一条,58 条慢命令吃掉大半时间)。
+- 找"谁调用了 X / 某字段在哪定义"这种问题,先 grep 定义点,再按调用链读 1-2 个文件,不要全仓翻。
+- 长任务(构建/部署/推送)放后台并带上限时;不要用 sleep/轮询命令原地等,等结果用合适的方式检查。
+- 连续 3 步没有新信息,就换方法或 message_jarvis 汇报卡点——不要用更多搜索硬撞。
+- 已经派了子代理/其它小弟去查的范围,自己不要再重复扫同一批仓库;等/收他们的结果做汇总,避免双份无用功。
+`
 
   // ── 双运行时(P6 Phase B):claude 运行时走独立 worker 实现(resume 语义),Pi 走下方原路径 ──
   if (getRuntimeId() === 'claude') {
@@ -275,6 +313,7 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
       userId, subtaskId, taskId, agentName, recipeId, domain,
       enrichedDescription, systemPrompt, agentSkillDir, workDir,
       customTools, context, recordedCwd,
+      resumeSessionId,
     })
     await finalizeSubtaskMeta(subtaskId, {
       turnCount: claudeResult.totalTurns,
@@ -292,6 +331,18 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
         cwd: recordedCwd || undefined,
         sessionId: claudeResult.sessionId,
         topics: extractKeywords(taskDescription),
+      }).catch(() => {})
+    }
+    // 失败语义:worker 把错误吞进 result(前缀 [执行错误])时,要抛出去让调度侧标 failed,
+    // 不能被当成"completed"混过去(真实事故:claude worker 中途退出,任务状态仍是 completed)。
+    if (claudeResult.result.startsWith('[执行错误]')) {
+      throw new Error(claudeResult.result.replace(/^\[执行错误\]\s*/, '').slice(0, 500))
+    }
+    // 登记 ticket 执行现场:同票据下次任务直接接这次(Claude 可 resume 会话)
+    if (ticketKey) {
+      await recordTicketRun(userId, ticketKey, {
+        subtaskId, sessionId: claudeResult.sessionId || undefined, runtime: 'claude',
+        assignee: recipeId, domain, at: Date.now(),
       }).catch(() => {})
     }
     return claudeResult.result
@@ -371,18 +422,37 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
     })
     await loader.reload()
 
+    // 会话落盘(不再 inMemory):进程重启后还能用同一个文件续跑。
+    // 续跑优先级:显式 resumeSessionFile > 新建。
+    const piSessionDir = join(homedir(), '.jarvis', 'pi-sessions')
+    let sessionManager = SessionManager.create(workDir, piSessionDir)
+    if (context?.resumeSessionFile) {
+      try {
+        sessionManager = SessionManager.open(context.resumeSessionFile)
+        console.log(`[pi] 续跑会话文件: ${context.resumeSessionFile}`)
+      } catch (err) {
+        console.log(`[pi] 会话文件打不开,改为新建: ${err instanceof Error ? err.message : String(err)}`)
+        sessionManager = SessionManager.create(workDir, piSessionDir)
+      }
+    }
     const { session } = await createAgentSession({
       cwd: workDir,
       model,
       modelRuntime,
       customTools,
       resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(workDir),
+      sessionManager,
       settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
       // 只启用 recipe 指定的内置工具 + customTools(默认全部启用)
       // 注意:Pi 的 tools 是 allowlist,传了就只启用列出的;不传则默认 read/bash/edit/write + customTools
       // 小弟通常需要全套内置能力,这里不传 tools 让默认生效。
     })
+
+    // 会话文件路径回传给调用方(写进 Execution.session_ref)
+    try {
+      const file = sessionManager.getSessionFile()
+      if (file) context?.onSessionFile?.(file)
+    } catch { /* 拿不到就算了,不影响执行 */ }
 
     // 事件订阅:翻译 Pi 事件 → progress / tool trace
     const unsubscribe = session.subscribe((event) => {
@@ -554,6 +624,12 @@ message_peer 发出去不用等,继续干;对方回了,下一轮 check_inbox 看
 
   const finalSessionId = sessionId || `auto-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   await recordAgentSession(userId, finalSessionId, recipeId, taskDescription, domain, recordedCwd)
+  // Pi 运行时无法跨进程 resume 会话,只登记现场(subtask 历史注入下次用)
+  if (ticketKey) {
+    await recordTicketRun(userId, ticketKey, {
+      subtaskId, runtime: 'pi', assignee: recipeId, domain, at: Date.now(),
+    }).catch(() => {})
+  }
   debug('recorded agent session:', finalSessionId, 'domain:', domain)
 
   if (!recipe && domain) {

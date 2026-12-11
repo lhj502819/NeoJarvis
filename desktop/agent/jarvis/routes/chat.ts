@@ -102,13 +102,16 @@ export function chatRoutes(): Router {
       res.status(409).json({ ok: false, error: '有任务正在执行,请先等待完成或取消后再清空记忆' })
       return
     }
+    // 先复位运行时(中断此刻正在跑的 think + 丢后台队列),并等它落定,再删库。
+    // 只拦小弟任务不够:Jarvis 本体思考中的回复会在删库之后写回,表现为"清了又回来"。
+    await orchestrator.resetRuntime(req.userId!)
     await serverPost(req.userId!, '/api/conversation/reset')
-    // P0 后的派生状态一并清:时间线/沟通日志/来源标记/线程与订阅/审批单
+    // P0 后的派生状态一并清:时间线/沟通日志/来源标记/线程与订阅/审批单/接力指针
     // (都是对话与执行痕迹的派生物;长期记忆自建规划中,接入后在此处决定是否同清)
     let cleared = 0
     try {
       cleared = await clearDocKinds(req.userId!, [
-        'timeline', 'comms', 'message-origin', 'task-origin',
+        'timeline', 'comms', 'message-origin', 'task-origin', 'ticket-run',
         'thread', 'trigger', 'subscription', 'approval', 'mtrace',
       ])
     } catch (err) {

@@ -356,6 +356,12 @@ body::after {
 }
 .chat-topbar-btn:hover { background: var(--bg-hover); color: var(--text); }
 .chat-topbar-btn[data-active="true"] { background: var(--bg-active); color: var(--text); }
+/* 带文字的按钮(清空记忆):常态可点,语义明确 */
+.chat-topbar-btn.text {
+  width: auto; padding: 0 10px; gap: 6px;
+  font-size: 12.5px; font-family: inherit; color: var(--text-muted);
+}
+.chat-topbar-btn.text:hover { color: var(--red); }
 
 /* ═══ 输入卡片(Codex 式大圆角卡) ═══ */
 .composer-wrap { padding: 8px 24px 20px; }
