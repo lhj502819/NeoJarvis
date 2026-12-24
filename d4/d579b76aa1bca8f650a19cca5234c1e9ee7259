@@ -1,0 +1,29 @@
+README.md
+  s_a2456c6ab037b5::t_24a3e277b3243c 5,9-10,18-20,24-28,36-61,66-69,79,81,85,102,104-110,112,116-117,120,136,138,140,147,149,160,193,195-199,221,223-224,230-234,261,270-271,273,279-280,284,292-293,300
+docs/dsh-migration/00-capability-inventory.md
+  s_6bf0dce8147a3c::t_94f5698884565a 1-243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "d4d579b76aa1bca8f650a19cca5234c1e9ee7259",
+  "prompts": {},
+  "sessions": {
+    "s_6bf0dce8147a3c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "599e03ea-e6cb-4b02-93e0-891c5ae0adef",
+        "model": "DeepSeek-V4.1-Flash-1017"
+      },
+      "human_author": "lihongjian.34 <lihongjian.34@jd.com>"
+    },
+    "s_a2456c6ab037b5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "fc2b523b-0136-4dbc-bbbd-31cd55accc15",
+        "model": "deepseek-v4-1-flash-261017"
+      },
+      "human_author": "lihongjian.34 <lihongjian.34@jd.com>"
+    }
+  }
+}
